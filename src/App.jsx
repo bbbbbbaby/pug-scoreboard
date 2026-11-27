@@ -59,7 +59,7 @@ function localToday() {
 // Fetch della config di visibilità con dedupe: chiamate concorrenti
 // condividono la stessa richiesta (evita doppio fetch al mount).
 // Versione installata su questo dispositivo
-const BUILD = "b80";
+const BUILD = "b81";
 
 // Pulizia totale: scarta il gestore della cache e le copie salvate, poi ricarica.
 async function aggiornaOra() {
@@ -140,6 +140,58 @@ async function registraDispositivo() {
       p_dispositivo: String(navigator.userAgent || "").slice(0, 200), p_installata: installata,
     });
   } catch (_) {}
+}
+
+// ─── LINK (Lab, Sfide, Badge) ────────────────────────────
+// Dall'app installata i link con target="_blank" non si aprono, e un indirizzo
+// scritto senza "https://" veniva letto come una pagina interna: non succedeva nulla.
+function linkSicuro(u) {
+  const t = String(u || "").trim();
+  if (!t) return "";
+  if (/^(https?:|mailto:|tel:)/i.test(t)) return t;
+  if (/^\/\//.test(t)) return "https:" + t;
+  return "https://" + t.replace(/^\/+/, "");
+}
+function appInstallata() {
+  try {
+    return !!(window.matchMedia && window.matchMedia("(display-mode: standalone)").matches)
+        || window.navigator.standalone === true;
+  } catch (_) { return false; }
+}
+function apriLink(ev, u) {
+  const url = linkSicuro(u);
+  if (!url) return;
+  if (ev) ev.preventDefault();
+  if (appInstallata()) { window.location.href = url; return; }
+  let w = null;
+  try { w = window.open(url, "_blank", "noopener,noreferrer"); } catch (_) {}
+  if (!w) window.location.href = url;
+}
+// Rende cliccabili gli indirizzi scritti dentro un testo libero
+function TestoConLink({ testo, style }) {
+  const t = String(testo || "");
+  if (!t) return null;
+  const parti = t.split(/(https?:\/\/[^\s<>"']+|www\.[^\s<>"']+)/gi);
+  return (
+    <span style={style}>
+      {parti.map((p, i) => (/^(https?:\/\/|www\.)/i.test(p)
+        ? <a key={i} href={linkSicuro(p)} target="_blank" rel="noreferrer"
+            onClick={(e) => apriLink(e, p)}
+            style={{ color: "var(--azzurro)", fontWeight: 700, wordBreak: "break-all" }}>{p}</a>
+        : <span key={i}>{p}</span>))}
+    </span>
+  );
+}
+
+function LinkFile({ url, children, style, className }) {
+  const u = linkSicuro(url);
+  if (!u) return null;
+  return (
+    <a href={u} target="_blank" rel="noreferrer" className={className} style={style}
+       onClick={(e) => apriLink(e, u)}>
+      {children}
+    </a>
+  );
 }
 
 let _visFetch = null;
@@ -5266,7 +5318,7 @@ function ActivitiesView({ sectionColors, setSectionColors }) {
       coin_cost: Number(form.coin_cost) || 0,
       max_participants: form.max_participants ? Number(form.max_participants) : null,
       educator_id: form.educator_id || null,
-      link: (form.link || "").trim() || null,
+      link: linkSicuro(form.link) || null,
       image_data: form.image_data || null,
     }).eq("id", editingId);
     if (error) { setCreateErr("❌ " + error.message); return; }
@@ -5295,7 +5347,7 @@ function ActivitiesView({ sectionColors, setSectionColors }) {
         coin_cost:     Number(form.coin_cost)     || 0,
         max_participants: form.max_participants ? Number(form.max_participants) : null,
         educator_id: form.educator_id || null,
-        link: (form.link || "").trim() || null,
+        link: linkSicuro(form.link) || null,
         image_data: form.image_data || null,
         is_active: true,
       });
@@ -5381,10 +5433,10 @@ function ActivitiesView({ sectionColors, setSectionColors }) {
                 ➕ Aggiungi giocatori
               </button>
               {a.link && (
-                <a href={a.link} target="_blank" rel="noreferrer"
+                <LinkFile url={a.link}
                   style={{ display:"inline-flex", alignItems:"center", gap:5, fontSize:11, color:"var(--azzurro)", fontWeight:700, textDecoration:"none", background:"rgba(163,207,254,.06)", border:"1px solid rgba(163,207,254,.18)", borderRadius:8, padding:"4px 10px", marginBottom:8 }}>
                   🔗 Link / file allegato
-                </a>
+                </LinkFile>
               )}
               <div className="act-rewards" style={{flexWrap:"wrap",gap:6}}>
                 <span className="reward-tag xp-tag">Max {a.xp_completed} XP</span>
@@ -5712,7 +5764,7 @@ function SfidaView({ sectionColors, setSectionColors, profile }) {
       coin_cost: 0,
       is_active: true,
       expires_at: form.expires_at ? new Date(form.expires_at + "T23:59:59").toISOString() : null,
-      link: form.link.trim() || null,
+      link: linkSicuro(form.link) || null,
       image_data: form.image_data || null,
       location: form.location || null,
       author_name: profile?.display_name || null,
@@ -5755,10 +5807,10 @@ function SfidaView({ sectionColors, setSectionColors, profile }) {
                 )}
               </div>
               {s.link && (
-                <a href={s.link} target="_blank" rel="noreferrer"
+                <LinkFile url={s.link}
                   style={{ display:"inline-flex", alignItems:"center", gap:5, fontSize:11, color:"var(--azzurro)", fontWeight:700, textDecoration:"none", background:"rgba(163,207,254,.08)", border:"1px solid rgba(163,207,254,.2)", borderRadius:8, padding:"4px 10px" }}>
                   🔗 Apri link / file
-                </a>
+                </LinkFile>
               )}
             </div>
           ))}
@@ -6283,7 +6335,7 @@ function MessagesView({ profile }) {
                     style={{maxWidth:"100%",maxHeight:200,borderRadius:10,marginBottom:6,display:"block"}}
                     alt="media" loading="lazy"/>
                 )}
-                <div style={{fontSize:13,color:"var(--text)"}}>{m.body}</div>
+                <div style={{fontSize:13,color:"var(--text)",whiteSpace:"pre-wrap"}}><TestoConLink testo={m.body}/></div>
               {m.media_data&&<img src={m.media_data} style={{maxWidth:"100%",maxHeight:180,borderRadius:10,marginTop:4}} alt=""/>}
               <MsgReactions msgId={m.id} myId={profile.id} gestore/>
               </div>
@@ -6306,7 +6358,7 @@ function MessagesView({ profile }) {
                   <span style={{fontSize:11,fontWeight:700,color:"var(--text3)"}}>{m.is_broadcast?"📢 Tutti":m.squad_id?"🛡️ Squadra":"👤 Diretto"}</span>
                   <span style={{fontSize:10,color:"var(--danger)",fontWeight:700}}>{m.cancelled_at?"✕ Annullato":"⏰ Scaduto"}</span>
                 </div>
-                <div style={{fontSize:12,color:"var(--text2)"}}>{m.body}</div>
+                <div style={{fontSize:12,color:"var(--text2)",whiteSpace:"pre-wrap"}}><TestoConLink testo={m.body}/></div>
               </div>
             ))}
           </div>
@@ -6590,7 +6642,7 @@ function AnnouncementsView({ profile }) {
                 </div>
               </div>
               <div style={{fontFamily:"'Funnel Display',sans-serif",fontSize:22,fontWeight:900,textTransform:"uppercase",color:"var(--text)",marginBottom:6}}>{a.title}</div>
-              {a.body&&<div style={{fontSize:13,color:"var(--text2)",lineHeight:1.5,marginBottom:8,whiteSpace:"pre-wrap"}}>{a.body}</div>}
+              {a.body&&<div style={{fontSize:13,color:"var(--text2)",lineHeight:1.5,marginBottom:8,whiteSpace:"pre-wrap"}}><TestoConLink testo={a.body}/></div>}
               {a.image_data&&<img src={a.image_data} style={{width:"100%",borderRadius:10,marginBottom:8,maxHeight:300,objectFit:"cover"}} alt=""/>}
               <button onClick={()=>del(a.id)} style={{background:"none",border:"none",color:"rgba(255,34,68,.5)",cursor:"pointer",fontSize:12,padding:"4px 0"}}>🗑️ Elimina</button>
             </div>
@@ -6634,7 +6686,7 @@ function PlayerAnnouncementsTab() {
           </div>
           <div className="abody">
             {a.title && <div style={{fontWeight:800,textTransform:"uppercase",fontSize:14,marginBottom:a.body?4:0}}>{a.title}</div>}
-            {a.body && <div style={{whiteSpace:"pre-wrap"}}>{a.body}</div>}
+            {a.body && <div style={{whiteSpace:"pre-wrap"}}><TestoConLink testo={a.body}/></div>}
             {a.image_data && <img src={a.image_data} style={{width:"100%",borderRadius:10,marginTop:8,maxHeight:260,objectFit:"cover"}} alt=""/>}
           </div>
         </div>
@@ -8832,7 +8884,7 @@ function PlayerDashboard({ profile, onLogout, sectionColors }) {
                 {(s.location||s.author_name) && <div style={{display:"flex",gap:6,flexWrap:"wrap",alignItems:"center",margin:"6px 0"}}>{s.location && <span style={{background:s.location==="BIG TOP"?"#D41323":"#339966",color:"#fff",fontWeight:800,fontSize:11,padding:"4px 10px",borderRadius:8,border:"2px solid #101010"}}>{s.location==="BIG TOP"?"🎪":"🛋️"} {s.location}</span>}{s.author_name && <span style={{fontSize:11,fontWeight:700,color:"var(--text3)"}}>🌱 {s.author_name}</span>}</div>}
                 <div style={{display:"flex",alignItems:"center",gap:8,flexWrap:"wrap",marginTop:6}}>
                   <span className="sfida-reward">🏆 +{s.xp_completed} XP · 🪙 +{s.coin_completed}</span>
-                  {s.link && <a href={s.link} target="_blank" rel="noreferrer" style={{display:"inline-flex",alignItems:"center",gap:4,fontSize:11,color:"var(--azzurro)",fontWeight:700,textDecoration:"none",background:"rgba(163,207,254,.1)",border:"1px solid rgba(163,207,254,.25)",borderRadius:8,padding:"4px 10px"}}>🔗 Apri link</a>}
+                  {s.link && <LinkFile url={s.link} style={{display:"inline-flex",alignItems:"center",gap:4,fontSize:11,color:"var(--azzurro)",fontWeight:700,textDecoration:"none",background:"rgba(163,207,254,.1)",border:"1px solid rgba(163,207,254,.25)",borderRadius:8,padding:"4px 10px"}}>🔗 Apri link</LinkFile>}
                 </div>
               </div>
             ))}
@@ -8845,7 +8897,7 @@ function PlayerDashboard({ profile, onLogout, sectionColors }) {
                   <div className="act-meta">{a.description}{a.duration_days ? ` · ${a.duration_days}g` : ""}</div>
                   {a.schedule && <div style={{fontSize:11,color:"#FDEF26",fontWeight:700,marginBottom:4}}>📅 {a.schedule}</div>}
                   {a.educator_id && <div style={{ fontSize: 12, color: "var(--verde)", fontWeight: 700, marginBottom: 6 }}>🌱 Lab guidato</div>}
-                  {a.link && <a href={a.link} target="_blank" rel="noreferrer" style={{ fontSize: 12, color: "var(--azzurro)", display: "block", marginBottom: 8 }}>🔗 Scopri di più</a>}
+                  {a.link && <LinkFile url={a.link} style={{ fontSize: 12, color: "var(--azzurro)", display: "block", marginBottom: 8 }}>🔗 Scopri di più</LinkFile>}
                   <div className="act-rewards" style={{ marginBottom: 10 }}>
                     <span className="reward-tag xp-tag">Fino a {a.xp_completed} XP</span>
                     <span className="reward-tag coin-tag">🪙 {a.coin_cost} costo</span>
@@ -8934,7 +8986,7 @@ function PlayerDashboard({ profile, onLogout, sectionColors }) {
                           }}/>
                       )}
                       <MsgReactions msgId={m.id} myId={profile.id}/>
-                      <div style={{fontSize:14,color:"var(--text)",lineHeight:1.5}}>{m.body}</div>
+                      <div style={{fontSize:14,color:"var(--text)",lineHeight:1.5,whiteSpace:"pre-wrap"}}><TestoConLink testo={m.body}/></div>
                     </div>
                   ))}
                 </div>
@@ -9000,7 +9052,7 @@ function PlayerDashboard({ profile, onLogout, sectionColors }) {
               <div style={{ fontSize: 13, color: "var(--azzurro)", fontWeight: 700, marginTop: 4 }}>+{selectedBadge.xp_awarded} XP · 🪙 +{selectedBadge.coin_awarded}</div>
             </div>
             {selectedBadge.badges?.description && <p style={{ fontSize: 14, color: "var(--text2)", lineHeight: 1.6, marginBottom: 12 }}>{selectedBadge.badges.description}</p>}
-            {selectedBadge.badges?.link && <a href={selectedBadge.badges.link} target="_blank" rel="noreferrer" className="btn btn-ghost" style={{ width: "100%", marginBottom: 8 }}>🔗 Scopri di più</a>}
+            {selectedBadge.badges?.link && <LinkFile url={selectedBadge.badges.link} className="btn btn-ghost" style={{ width: "100%", marginBottom: 8 }}>🔗 Scopri di più</LinkFile>}
             <div style={{ fontSize: 11, color: "var(--text3)", textAlign: "center", marginBottom: 12 }}>Assegnato il {new Date(selectedBadge.assigned_at).toLocaleDateString("it-IT")}</div>
             <button className="btn btn-ghost" style={{ width: "100%" }} onClick={() => setSelectedBadge(null)}>Chiudi</button>
           </div>
@@ -9599,59 +9651,100 @@ function PuliziaView() {
   );
 }
 
-// ─── ADMIN RESET PASSWORD ───────────────────────────────
-function AdminResetPwdForm({ educator, onClose }) {
-  const [newPwd, setNewPwd] = useState("");
-  const [loading, setLoading] = useState(false);
-  const [ok, setOk] = useState(false);
-  const [err, setErr] = useState("");
+// ─── PASSWORD DEI GIARDINIERI ───────────────────────────
+const PWD_PAROLE = ["verde","giallo","rosso","azzurro","rosa","bosco","fiore","seme","foglia","radice","luna","sole","nuvola","stella","pioggia","vento","gatto","riccio","rana","ape"];
+function generaPassword() {
+  const p = () => PWD_PAROLE[Math.floor(Math.random() * PWD_PAROLE.length)];
+  let a = p(), b = p();
+  while (b === a) b = p();
+  return a + "-" + b + "-" + (10 + Math.floor(Math.random() * 90));
+}
 
-  async function reset() {
-    if (newPwd.length < 8) { setErr("Minimo 8 caratteri"); return; }
-    setLoading(true); setErr("");
+function PannelloPassword({ educator, registrata, onSalvata, onClose }) {
+  const [nuova, setNuova] = useState("");
+  const [vedi, setVedi] = useState(false);
+  const [lavoro, setLavoro] = useState(false);
+  const [msg, setMsg] = useState("");
+  const [err, setErr] = useState("");
+  const attuale = registrata?.password || "";
+
+  async function copia(testo) {
+    try { await navigator.clipboard.writeText(testo); setMsg("Copiata."); setTimeout(() => setMsg(""), 2500); }
+    catch (_) { setMsg("Copia non riuscita: selezionala a mano."); setTimeout(() => setMsg(""), 4000); }
+  }
+
+  async function salva() {
+    setErr(""); setMsg("");
+    if (nuova.trim().length < 8) { setErr("La password deve avere almeno 8 caratteri."); return; }
+    setLavoro(true);
     try {
-      const res = await fetch(`${SUPABASE_URL}/functions/v1/delete-educator`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "Authorization": `Bearer ${PUSH_ANON_KEY}` },
-        body: JSON.stringify({ action: "reset_password", educator_id: educator.id, new_password: newPwd }),
-      });
-      const data = await res.json();
-      setLoading(false);
-      if (data.error) { setErr(data.error); return; }
-      setOk(true);
-      setTimeout(onClose, 2000);
-    } catch(e) { setErr(e.message); setLoading(false); }
+      const r = await sb.rpc("admin_set_educator_password", { p_id: educator.id, p_password: nuova.trim() });
+      setLavoro(false);
+      if (r.error) throw new Error(/could not find|does not exist|schema cache/i.test(r.error.message || "") ? "manca la migrazione 046 nel database" : r.error.message);
+      if (r.data && r.data.error) throw new Error(r.data.error);
+      setMsg("✅ Password aggiornata.");
+      setNuova(""); setVedi(true);
+      onSalvata();
+    } catch (e) { setLavoro(false); setErr("Non salvata: " + (e.message || String(e))); }
   }
 
   return (
     <div>
-      <div className="modal-title">🔑 Reset password</div>
-      <div style={{fontSize:13,color:"var(--text3)",marginBottom:14}}>Giardiniere: <strong style={{color:"var(--text)"}}>{educator.display_name}</strong></div>
-      {ok ? (
-        <div style={{textAlign:"center",padding:"20px 0"}}>
-          <div style={{fontSize:40,marginBottom:8}}>✅</div>
-          <div style={{fontWeight:700,color:"var(--neon-green)"}}>Password aggiornata!</div>
+      <div className="modal-title">🔑 Password di {educator.display_name}</div>
+
+      <div style={{ fontSize: 12, color: "var(--text3)", marginBottom: 10 }}>
+        Accesso: <strong style={{ color: "var(--text)" }}>{registrata?.email || educator.email || "email non disponibile"}</strong>
+      </div>
+
+      <div style={{ border: "2px solid #101010", borderRadius: 12, padding: "10px 12px", marginBottom: 12 }}>
+        <div style={{ fontSize: 10, fontWeight: 800, letterSpacing: ".1em", textTransform: "uppercase", color: "var(--text3)", marginBottom: 4 }}>Password attuale</div>
+        {attuale ? (
+          <>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+              <div style={{ fontSize: 18, fontWeight: 900, letterSpacing: vedi ? ".02em" : ".2em", wordBreak: "break-all", flex: 1, minWidth: 120 }}>
+                {vedi ? attuale : "•".repeat(Math.min(14, attuale.length))}
+              </div>
+              <button className="btn btn-ghost btn-xs" onClick={() => setVedi(v => !v)}>{vedi ? "Nascondi" : "Mostra"}</button>
+              <button className="btn btn-ghost btn-xs" onClick={() => copia(attuale)}>Copia</button>
+            </div>
+            {registrata?.updated_at && (
+              <div style={{ fontSize: 10, color: "var(--text3)", marginTop: 4 }}>
+                impostata il {new Date(registrata.updated_at).toLocaleDateString("it-IT", { day: "2-digit", month: "2-digit", year: "numeric" })}
+              </div>
+            )}
+          </>
+        ) : (
+          <div style={{ fontSize: 12, color: "var(--text3)" }}>
+            Non registrata: questo account ha una password scelta prima, che il sistema conserva cifrata e nessuno può rileggere. Impostane una nuova qui sotto per poterla rivedere.
+          </div>
+        )}
+      </div>
+
+      <div className="form-group">
+        <label className="form-label">Nuova password</label>
+        <div style={{ display: "flex", gap: 6 }}>
+          <input className="form-input" type="text" value={nuova} style={{ flex: 1 }}
+            onChange={e => { setNuova(e.target.value); setErr(""); }} placeholder="Almeno 8 caratteri"/>
+          <button className="btn btn-ghost btn-sm" title="Proponi una password facile da dire" onClick={() => { setNuova(generaPassword()); setErr(""); }}>🎲</button>
         </div>
-      ) : (
-        <>
-          <div className="form-group">
-            <label className="form-label">Nuova password</label>
-            <input type="password" className="form-input" value={newPwd}
-              onChange={e=>setNewPwd(e.target.value)} placeholder="Minimo 8 caratteri" autoFocus/>
-          </div>
-          {err && <div style={{color:"var(--danger)",fontSize:13,marginBottom:12}}>{err}</div>}
-          <div style={{display:"flex",gap:8}}>
-            <button className="btn btn-primary" style={{flex:1}} onClick={reset} disabled={loading||newPwd.length<8}>
-              {loading?"⏳ Aggiornamento…":"Salva nuova password"}
-            </button>
-            <button className="btn btn-ghost btn-sm" onClick={onClose}>Annulla</button>
-          </div>
-        </>
-      )}
+      </div>
+
+      {err && <div style={{ color: "#D41323", fontSize: 12, fontWeight: 700, marginBottom: 8 }}>{err}</div>}
+      {msg && <div style={{ color: "var(--text2)", fontSize: 12, fontWeight: 700, marginBottom: 8 }}>{msg}</div>}
+
+      <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+        <button className="btn btn-primary" style={{ flex: 1, minWidth: 140 }} disabled={lavoro || nuova.trim().length < 8} onClick={salva}>
+          {lavoro ? "⏳ Salvataggio…" : "Salva nuova password"}
+        </button>
+        <button className="btn btn-ghost btn-sm" onClick={onClose}>Chiudi</button>
+      </div>
+
+      <div style={{ fontSize: 11, color: "var(--text3)", marginTop: 10, lineHeight: 1.45 }}>
+        ⚠️ La password resta leggibile qui dentro, e la vedono admin e 👑 Super Giardinieri. Consegnala di persona e non scriverla in chat.
+      </div>
     </div>
   );
 }
-
 
 // ─── ACCOUNT ADMIN (cessione account) ────────────────────
 // Permette all'admin di cambiare nome visualizzato ed email di accesso,
@@ -10081,6 +10174,14 @@ function AdminView({ profile }) {
   const [showCreate, setShowCreate] = useState(false);
   const [resetTarget, setResetTarget] = useState(null);
   const [aggMsg, setAggMsg] = useState("");
+  const [passwords, setPasswords] = useState({});
+  const caricaPassword = useCallback(async () => {
+    try {
+      const r = await sb.rpc("admin_educator_passwords");
+      if (!r.error && r.data && r.data.righe) setPasswords(r.data.righe);
+    } catch (_) {}
+  }, []);
+  useEffect(() => { caricaPassword(); }, [caricaPassword]);
   const [form, setForm] = useState({ display_name:"", email:"", password:"", avatar_url:"", perms:null });
   const [permsTarget, setPermsTarget] = useState(null);
   const [msg, setMsg] = useState("");
@@ -10260,8 +10361,14 @@ function AdminView({ profile }) {
     const e = await staffRpc("admin_create_educator", { p_email: form.email.trim(), p_password: form.password.trim(), p_display_name: form.display_name.trim(), p_avatar_url: form.avatar_url.trim() || null, p_perms: isSuperPerms(form.perms) ? SUPER_PERMS : Array.isArray(form.perms) ? form.perms : null });
     setCreating(false);
     if (e) { setErr("Non creato: " + e); return; }
+    try {
+      const nuovo = (await sb.from("profiles").select("id").eq("display_name", form.display_name.trim()).eq("role","educator").maybeSingle()).data;
+      if (nuovo?.id && form.password.trim().length >= 8) {
+        await sb.rpc("admin_set_educator_password", { p_id: nuovo.id, p_password: form.password.trim() });
+      }
+    } catch (_) {}
     setMsg(`✅ Giardiniere "${form.display_name}" creato! Email: ${form.email.trim()} · Password: ${form.password.trim()}`);
-    setForm({ display_name:"", email:"", password:"", avatar_url:"", perms:null }); setShowCreate(false); load();
+    setForm({ display_name:"", email:"", password:"", avatar_url:"", perms:null }); setShowCreate(false); load(); caricaPassword();
   }
 
   async function saveEdu(e) {
@@ -10329,7 +10436,8 @@ function AdminView({ profile }) {
       {resetTarget && (
         <div className="modal-bg" onClick={()=>setResetTarget(null)}>
           <div className="modal" onClick={e=>e.stopPropagation()}>
-            <AdminResetPwdForm educator={resetTarget} onClose={()=>setResetTarget(null)}/>
+            <PannelloPassword educator={resetTarget} registrata={passwords[resetTarget.id]}
+              onSalvata={caricaPassword} onClose={()=>setResetTarget(null)}/>
           </div>
         </div>
       )}
@@ -10419,6 +10527,7 @@ function AdminView({ profile }) {
                 <div style={{display:"flex",gap:6}}>
                   <button className="btn btn-ghost btn-xs" onClick={()=>setEditEdu({...e})}>✏️</button>
                   <button className="btn btn-ghost btn-xs" title="Permessi" onClick={()=>setPermsTarget({id:e.id,display_name:e.display_name,perms:Array.isArray(e.perms)?[...e.perms]:null})}>🔐</button>
+                  <button className="btn btn-ghost btn-xs" title="Password" onClick={()=>setResetTarget({id:e.id,display_name:e.display_name,email:e.email||""})}>🔑</button>
                   <button className="btn btn-ghost btn-xs" onClick={()=>setEditAvatar({id:e.id,display_name:e.display_name,avatar_url:e.avatar_url||""})} title="Cambia avatar">🖼️</button>
                   <button className="btn btn-danger btn-xs" onClick={()=>deleteEdu(e.id,e.display_name)}>🗑️</button>
                 </div>
