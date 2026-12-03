@@ -59,7 +59,7 @@ function localToday() {
 // Fetch della config di visibilità con dedupe: chiamate concorrenti
 // condividono la stessa richiesta (evita doppio fetch al mount).
 // Versione installata su questo dispositivo
-const BUILD = "b86";
+const BUILD = "b88";
 
 // Pulizia totale: scarta il gestore della cache e le copie salvate, poi ricarica.
 async function aggiornaOra() {
@@ -11240,7 +11240,12 @@ const LUNA_FASI = [
 const lunaFase = (f) => (LUNA_FASI.find(x => x[0] === f) || [f, f])[1];
 // Metodo di colorazione: si cambia qui ("riempie" | "satura")
 const LUNA_METODO = "riempie";
-const lunaErr = (e) => /could not find|does not exist|schema cache/i.test((e && e.message) || "") ? "manca la migrazione 047 nel database" : ((e && e.message) || String(e));
+const lunaErr = (e) => {
+  const m = (e && e.message) || String(e);
+  if (/permission denied for function/i.test(m)) return "accesso scaduto: esci e rientra con email e password";
+  if (/could not find|does not exist|schema cache/i.test(m)) return "manca la migrazione 047 nel database";
+  return m;
+};
 
 // ── Avatar in missione: elenco condiviso (indirizzo avatar → inchiostri) ──
 const lunaStore = { map: {}, listeners: new Set(), timer: null };
@@ -11415,7 +11420,8 @@ function LunaGiocatore({ profile, bloccato, onNome }) {
 // ═══ LATO GIARDINIERI: MISSIONE LUNA ════════════════════════════════
 const CARD_GRUPPO = { ...LUNA_COST, garden: { nome: "Garden", colore: "#339966", testo: "#fff", icona: "🌱" } };
 // Tavola A4 con 8 card (2 colonne × 4 righe) + retro, come i mockup dei grafici.
-const CARD_SFONDO = { fenice: "/card/fenice.webp", centauro: "/card/centauro.webp", unicorno: "/card/unicorno.webp", garden: "/card/centauro.webp" };
+const CARD_SFONDO = { fenice: "/card-fenice.webp", centauro: "/card-centauro.webp", unicorno: "/card-unicorno.webp", garden: "/card-centauro.webp" };
+const CARD_RETRO = "/card-retro.webp";
 function cardNomeLeggibile(s) {
   return String(s || "").replace(/([a-zà-ÿ])([A-Z])/g, "$1 $2").replace(/([A-Za-z])(\d)/g, "$1 $2").toUpperCase();
 }
@@ -11437,13 +11443,13 @@ function cardTavolaHtml(lista, titolo, opz = {}) {
   };
   const fronte = (e, k) => {
     const g = e.costellazione || e.gruppo || "garden";
-    return `<div class="card" style="${pos(k, false)};background-image:url('${base}${CARD_SFONDO[g] || CARD_SFONDO.garden}')">
+    return `<div class="card" style="${pos(k, false)}"><img class="sfondo" src="${base}${CARD_SFONDO[g] || CARD_SFONDO.garden}"/>
       <div class="av"><img src="${base}${esc(e.avatar_url)}"${opz.bn ? ' style="filter:grayscale(1) contrast(1.15)"' : ""}/></div>
       <div class="nome"><span>${esc(cardNomeLeggibile(e.avatar_nome || e.display_name))}</span></div>
       <div class="qr"><img src="${qrImgFor({ id: e.player_id }, 400)}"/></div>
     </div>`;
   };
-  const retro = (e, k) => `<div class="card" style="${pos(k, true)};background-image:url('${base}/card/retro.webp')"></div>`;
+  const retro = (e, k) => `<div class="card" style="${pos(k, true)}"><img class="sfondo" src="${base}${CARD_RETRO}"/></div>`;
   const html = pagine.map(p =>
     `<section class="pag">${segni()}${p.map(fronte).join("")}</section><section class="pag">${segni()}${p.map(retro).join("")}</section>`
   ).join("");
@@ -11451,10 +11457,11 @@ function cardTavolaHtml(lista, titolo, opz = {}) {
 <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Audiowide&display=block" rel="stylesheet">
 <style>
-  @page{size:A4;margin:0} *{box-sizing:border-box} html,body{margin:0;padding:0}
+  @page{size:A4;margin:0} *{box-sizing:border-box;-webkit-print-color-adjust:exact;print-color-adjust:exact} html,body{margin:0;padding:0}
   .pag{position:relative;width:210mm;height:297mm;overflow:hidden;page-break-after:always;break-after:page}
   .pag:last-child{page-break-after:auto;break-after:auto}
-  .card{position:absolute;width:${W}mm;height:${H}mm;background-size:100% 100%;background-repeat:no-repeat}
+  .card{position:absolute;width:${W}mm;height:${H}mm}
+  .card img.sfondo{position:absolute;left:0;top:0;width:100%;height:100%;display:block}
   .av{position:absolute;left:5.49%;top:7.85%;width:36.36%;height:73.04%;display:flex;align-items:flex-end;justify-content:center;overflow:visible}
   .av img{flex:none;width:118%;height:auto;max-height:110%;object-fit:contain;object-position:center bottom}
   .nome{position:absolute;left:45.9%;top:13.8%;width:49.5%;height:26.5%;display:flex;align-items:center;overflow:hidden}
@@ -11474,8 +11481,6 @@ function cardTavolaHtml(lista, titolo, opz = {}) {
   });
   var imgs = Array.prototype.slice.call(document.images);
   await Promise.all(imgs.map(function(im){ return im.complete ? 0 : new Promise(function(r){ im.onload = im.onerror = r; }); }));
-  var bg = ${JSON.stringify(Object.values(CARD_SFONDO).concat(["/card/retro.webp"]))};
-  await Promise.all(bg.map(function(u){ return new Promise(function(r){ var i = new Image(); i.onload = i.onerror = r; i.src = '${base}' + u; }); }));
   setTimeout(function(){ window.print(); }, 300);
 })();
 <\/script></body></html>`;
@@ -12627,6 +12632,13 @@ function EducatorShell({ profile, onLogout }) {
 
   const sharedProps = { sectionColors, setSectionColors, profile };
   useEffect(() => { lunaAvvia(); }, []);
+  const [senzaAccesso, setSenzaAccesso] = useState(!!window.__pugSenzaAccesso);
+  useEffect(() => {
+    const f = () => setSenzaAccesso(true);
+    window.addEventListener("pug:senza-accesso", f);
+    sb.auth.getSession().then(({ data }) => { if (!data?.session) setSenzaAccesso(true); }).catch(() => {});
+    return () => window.removeEventListener("pug:senza-accesso", f);
+  }, []);
 
   return (
     <div className="edu-layout">
@@ -12885,6 +12897,12 @@ function EducatorShell({ profile, onLogout }) {
           </div>
           </>)}
         <div className="content edu-content-wrap">
+          {senzaAccesso && (
+            <div style={{ background: "#D41323", color: "#fff", borderRadius: 12, padding: "10px 14px", margin: "8px 12px 12px", display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap", border: "3px solid #101010" }}>
+              <div style={{ flex: 1, minWidth: 200, fontSize: 13, fontWeight: 700 }}>⚠️ Il tuo accesso è scaduto: le sezioni nuove non si aprono e alcuni salvataggi non hanno effetto. Esci e rientra con email e password.</div>
+              <button className="btn btn-sm" style={{ background: "#fff", color: "#101010", fontWeight: 900 }} onClick={onLogout}>Esci e rientra</button>
+            </div>
+          )}
           {!["classifica","presenze","attivita","badge","sfida","bigtop"].includes(tab) && (
             <SectionBanner sectionKey={tab} title={`${cur?.[1]||""} ${cur?.[2]||""}`} sectionColors={sectionColors}/>
           )}
@@ -13159,8 +13177,9 @@ export default function App() {
                   localStorage.setItem("pug_edu", JSON.stringify(p));
                 }
               }
-              // Se non c'è sessione: NON sloggare. L'educator resta col cache.
-              // Potrà ri-autenticarsi se serve, ma la navigazione resta fluida.
+              // Se non c'è sessione: NON sloggare. L'educator resta col cache,
+              // ma l'app mostra un avviso: senza accesso valido molte cose non salvano.
+              if (!session) { window.__pugSenzaAccesso = true; window.dispatchEvent(new Event("pug:senza-accesso")); }
             } catch(_) {} // rimani loggato
           })();
           // Ascolta solo il logout ESPLICITO
