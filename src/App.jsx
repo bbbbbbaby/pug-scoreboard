@@ -59,7 +59,7 @@ function localToday() {
 // Fetch della config di visibilità con dedupe: chiamate concorrenti
 // condividono la stessa richiesta (evita doppio fetch al mount).
 // Versione installata su questo dispositivo
-const BUILD = "b83";
+const BUILD = "b84";
 
 // Pulizia totale: scarta il gestore della cache e le copie salvate, poi ricarica.
 async function aggiornaOra() {
@@ -2467,6 +2467,8 @@ function QRScanner({ onScan, onClose }) {
 function AvatarPicker({ selected, onSelect, squadFilter }) {
   const [manifest, setManifest] = useState(null);
   const [activeTab, setActiveTab] = useState(squadFilter || "Azzurra");
+  const [quantiAvatar, setQuantiAvatar] = useState(60);
+  useEffect(() => { setQuantiAvatar(60); }, [activeTab]);
 
   useEffect(() => {
     fetch("/avatars/_manifest.json")
@@ -2496,12 +2498,12 @@ function AvatarPicker({ selected, onSelect, squadFilter }) {
       </div>
       <div className="av-picker-wrap">
         <div className="av-picker-grid">
-          {(manifest[activeTab]||[]).map(name => {
+          {(manifest[activeTab]||[]).slice(0, quantiAvatar).map(name => {
             const url = `/avatars/${name}.webp`;
             const isSel = selected === url;
             return (
               <div key={name} className={`av-picker-item ${isSel?"sel":""}`} onClick={()=>onSelect(isSel ? "" : url)}>
-                <img src={url} alt={name} loading="lazy" decoding="async" width={52} height={52}
+                <img src={url} alt={name} width={52} height={52}
                   style={{width:52,height:52,objectFit:"contain",display:"block"}}
                   onError={e=>{e.target.src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 52 52'%3E%3Crect width='52' height='52' fill='%23333'/%3E%3Ctext x='26' y='34' text-anchor='middle' font-size='24'%3E🌱%3C/text%3E%3C/svg%3E";}}/>
                 <span>{name.replace(/^[agvn]_/,"")}</span>
@@ -2509,6 +2511,11 @@ function AvatarPicker({ selected, onSelect, squadFilter }) {
             );
           })}
         </div>
+        {(manifest[activeTab]||[]).length > quantiAvatar && (
+          <button type="button" className="btn btn-ghost btn-sm" style={{ width: "100%", marginTop: 8 }} onClick={() => setQuantiAvatar(q => q + 60)}>
+            Mostra altri ({(manifest[activeTab]||[]).length - quantiAvatar})
+          </button>
+        )}
       </div>
     </div>
   );
@@ -11320,11 +11327,18 @@ function LunaGiocatore({ profile, bloccato, onNome }) {
   const [nome, setNome] = useState("");
   const [sopr, setSopr] = useState("");
   const [errNome, setErrNome] = useState("");
+  const [card, setCard] = useState(null);
+  const cardChiesta = useRef(false);
   const carica = useCallback(async () => {
     try {
       const { data, error } = await sb.rpc("luna_mio_stato");
       if (error) return;
       setSt(data || null);
+      if (!data && !cardChiesta.current) {
+        cardChiesta.current = true;
+        const r = await sb.rpc("pug_card_mia");
+        if (!r.error) setCard(r.data || null);
+      }
       if (data?.adesso) setDelta(new Date(data.adesso).getTime() - Date.now());
     } catch (_) {}
   }, []);
@@ -11335,9 +11349,37 @@ function LunaGiocatore({ profile, bloccato, onNome }) {
     document.addEventListener("visibilitychange", vis);
     return () => { clearInterval(id); document.removeEventListener("visibilitychange", vis); };
   }, [carica]);
-  useEffect(() => { if (st?.scrivi_nome && !sopr) setSopr(profile?.display_name || ""); }, [st?.scrivi_nome]);
+  useEffect(() => { if ((st?.scrivi_nome || card?.scrivi_nome) && !sopr) setSopr(profile?.display_name || ""); }, [st?.scrivi_nome, card?.scrivi_nome]);
   useOrologio(!!st?.timer_fine);
-  if (!st) return null;
+  async function salvaNome() {
+    setErrNome("");
+    const { data, error } = await sb.rpc("luna_scrivi_nome", { p_nome: nome.trim(), p_soprannome: sopr.trim() || null });
+    if (error) { setErrNome(lunaErr(error)); return; }
+    if (data?.error === "nome_corto") { setErrNome("Scrivi il tuo nome (almeno 2 lettere)."); return; }
+    if (data?.error === "soprannome_preso") { setErrNome("Questo soprannome è già di un altro giocatore."); return; }
+    if (data?.error) { setErrNome(data.error); return; }
+    onNome && onNome({ first_name: nome.trim(), display_name: sopr.trim() || profile?.display_name });
+    setCard(null);
+    carica();
+  }
+
+  const modaleNome = (titolo, sotto, inks) => (
+        <div className="modal-bg" style={{ zIndex: 9000 }}>
+          <div className="modal" style={{ maxWidth: 360, textAlign: "center" }}>
+            <div style={{ display: "flex", justifyContent: "center", marginBottom: 8 }}><LunaAvatar url={profile?.avatar_url} inks={inks} size={110} /></div>
+            <div className="modal-title">{titolo}</div>
+            <div style={{ fontSize: 13, color: "var(--text3)", marginBottom: 12 }}>{sotto}</div>
+            <div className="form-group" style={{ textAlign: "left" }}><label className="form-label">Il tuo nome</label>
+              <input className="form-input" value={nome} maxLength={40} onChange={e => setNome(e.target.value)} placeholder="Nome" autoFocus /></div>
+            <div className="form-group" style={{ textAlign: "left" }}><label className="form-label">Soprannome nel gioco</label>
+              <input className="form-input" value={sopr} maxLength={30} onChange={e => setSopr(e.target.value)} />
+              <div style={{ fontSize: 11, color: "var(--text3)", marginTop: 4 }}>Puoi tenere il nome del tuo avatar.</div></div>
+            {errNome && <div style={{ color: "var(--rosso, #D41323)", fontSize: 12, marginBottom: 8 }}>{errNome}</div>}
+            <button className="btn btn-yellow" style={{ width: "100%" }} disabled={nome.trim().length < 2} onClick={salvaNome}>Salva</button>
+          </div>
+        </div>
+  );
+  if (!st) return (card?.scrivi_nome && !bloccato) ? modaleNome("🌱 Benvenuto al Garden!", "Il tuo avatar è pronto. Come ti chiami?", "YMC") : null;
   const c = LUNA_COST[st.costellazione] || LUNA_COST.fenice;
 
   if (st.arrestato) {
@@ -11351,36 +11393,10 @@ function LunaGiocatore({ profile, bloccato, onNome }) {
     );
   }
 
-  async function salvaNome() {
-    setErrNome("");
-    const { data, error } = await sb.rpc("luna_scrivi_nome", { p_nome: nome.trim(), p_soprannome: sopr.trim() || null });
-    if (error) { setErrNome(lunaErr(error)); return; }
-    if (data?.error === "nome_corto") { setErrNome("Scrivi il tuo nome (almeno 2 lettere)."); return; }
-    if (data?.error === "soprannome_preso") { setErrNome("Questo soprannome è già di un altro giocatore."); return; }
-    if (data?.error) { setErrNome(data.error); return; }
-    onNome && onNome({ first_name: nome.trim(), display_name: sopr.trim() || profile?.display_name });
-    carica();
-  }
-
   const ms = lunaRestante(st.timer_fine, null, delta);
   return (
     <>
-      {st.scrivi_nome && !bloccato && (
-        <div className="modal-bg" style={{ zIndex: 9000 }}>
-          <div className="modal" style={{ maxWidth: 360, textAlign: "center" }}>
-            <div style={{ display: "flex", justifyContent: "center", marginBottom: 8 }}><LunaAvatar url={profile?.avatar_url} inks={st.inchiostri} size={110} /></div>
-            <div className="modal-title">🌙 Benvenuto a bordo!</div>
-            <div style={{ fontSize: 13, color: "var(--text3)", marginBottom: 12 }}>Sei nella costellazione <b style={{ color: c.colore }}>{c.icona} {c.nome}</b>. Come ti chiami?</div>
-            <div className="form-group" style={{ textAlign: "left" }}><label className="form-label">Il tuo nome</label>
-              <input className="form-input" value={nome} maxLength={40} onChange={e => setNome(e.target.value)} placeholder="Nome" autoFocus /></div>
-            <div className="form-group" style={{ textAlign: "left" }}><label className="form-label">Soprannome nel gioco</label>
-              <input className="form-input" value={sopr} maxLength={30} onChange={e => setSopr(e.target.value)} />
-              <div style={{ fontSize: 11, color: "var(--text3)", marginTop: 4 }}>Puoi tenere il nome del tuo avatar.</div></div>
-            {errNome && <div style={{ color: "var(--rosso, #D41323)", fontSize: 12, marginBottom: 8 }}>{errNome}</div>}
-            <button className="btn btn-yellow" style={{ width: "100%" }} disabled={nome.trim().length < 2} onClick={salvaNome}>Salva</button>
-          </div>
-        </div>
-      )}
+      {st.scrivi_nome && !bloccato && modaleNome("🌙 Benvenuto a bordo!", <>Sei nella costellazione <b style={{ color: c.colore }}>{c.icona} {c.nome}</b>. Come ti chiami?</>, st.inchiostri)}
       <div style={{ margin: "8px 12px 4px", borderRadius: 16, border: "3px solid #101010", background: "#101010", color: "#fff", padding: 12, display: "flex", gap: 12, alignItems: "center" }}>
         <LunaAvatar url={profile?.avatar_url} inks={st.inchiostri} size={70} puntini />
         <div style={{ flex: 1, minWidth: 0 }}>
@@ -11397,6 +11413,62 @@ function LunaGiocatore({ profile, bloccato, onNome }) {
 }
 
 // ═══ LATO GIARDINIERI: MISSIONE LUNA ════════════════════════════════
+const CARD_GRUPPO = { ...LUNA_COST, garden: { nome: "Garden", colore: "#339966", testo: "#fff", icona: "🌱" } };
+function lunaStampaCard(lista, titolo) {
+  const w = window.open("", "_blank");
+  if (!w) { alert("Il browser ha bloccato la finestra: consenti i popup."); return; }
+  const card = (e) => {
+    const c = CARD_GRUPPO[e.costellazione || e.gruppo] || CARD_GRUPPO.garden;
+    const qr = qrImgFor({ id: e.player_id }, 300);
+    return `<div class="card"><div class="top" style="background:${c.colore};color:${c.testo}">${c.icona} ${c.nome.toUpperCase()}</div>
+      <img class="av" src="${window.location.origin}${e.avatar_url}"/>
+      <div class="nome">${(e.avatar_nome || e.display_name || "").replace(/</g, "&lt;")}</div>
+      <img class="qr" src="${qr}"/>
+      <div class="pin">PIN al primo accesso: <b>1234</b></div></div>`;
+  };
+  w.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>Card · ${String(titolo || "").replace(/</g, "&lt;")}</title><style>
+    @page{size:A4;margin:8mm} body{font-family:Arial,sans-serif;margin:0}
+    .grid{display:grid;grid-template-columns:repeat(3,1fr);gap:6mm}
+    .card{border:2px solid #101010;border-radius:5mm;overflow:hidden;text-align:center;page-break-inside:avoid;height:88mm;display:flex;flex-direction:column;align-items:center}
+    .top{width:100%;font-weight:900;font-size:13px;padding:2mm 0;letter-spacing:.08em}
+    .av{width:34mm;height:34mm;object-fit:contain;filter:grayscale(1) contrast(1.15);margin-top:2mm}
+    .nome{font-weight:900;font-size:13px;margin:1mm 2mm}
+    .qr{width:28mm;height:28mm}
+    .pin{font-size:9px;margin-top:1mm}
+  </style></head><body><div class="grid">${lista.map(card).join("")}</div>
+  <script>window.onload=()=>setTimeout(()=>window.print(),1200)<\/script></body></html>`);
+  w.document.close();
+}
+
+function CardPronte() {
+  const [cont, setCont] = useState(null);
+  const [lavoro, setLavoro] = useState("");
+  useEffect(() => { sb.rpc("pug_card_conteggi").then(({ data }) => setCont(data || {}), () => setCont({})); }, []);
+  async function stampa(g) {
+    setLavoro(g);
+    const { data, error } = await sb.rpc("pug_card_elenco", { p_gruppo: g, p_solo_libere: true });
+    setLavoro("");
+    if (error) { addToast("❌ " + lunaErr(error), "error"); return; }
+    if (!data?.length) { addToast("Nessuna card libera in questo gruppo", "error"); return; }
+    lunaStampaCard(data, "Card " + CARD_GRUPPO[g].nome);
+  }
+  if (!cont || !Object.keys(cont).length) return null;
+  return (
+    <div style={{ border: "2px solid #101010", borderRadius: 12, padding: "10px 12px", marginBottom: 16 }}>
+      <div style={{ fontWeight: 900, marginBottom: 6 }}>🃏 Card pronte (un giocatore per ogni avatar nuovo)</div>
+      <div style={{ fontSize: 12, color: "var(--text3)", marginBottom: 8 }}>Libere = mai usate. Quelle delle costellazioni si aggiungono ai lab; quelle del Garden si danno ai nuovi iscritti.</div>
+      <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+        {["fenice", "centauro", "unicorno", "garden"].filter(g => cont[g]).map(g => (
+          <button key={g} className="btn btn-sm" disabled={!!lavoro} onClick={() => stampa(g)}
+            style={{ background: CARD_GRUPPO[g].colore, color: CARD_GRUPPO[g].testo, border: "2px solid #101010", fontWeight: 900 }}>
+            {lavoro === g ? "⏳" : "🖨️"} {CARD_GRUPPO[g].icona} {CARD_GRUPPO[g].nome} · {cont[g].libere}/{cont[g].totali}
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
 function LunaView({ profile }) {
   const [labs, setLabs] = useState(null);
   const [errore, setErrore] = useState("");
@@ -11421,7 +11493,7 @@ function LunaView({ profile }) {
   return (
     <div>
       {errore && <div className="empty" style={{ color: "var(--rosso, #D41323)" }}>⚠️ {errore}</div>}
-      {liberi && <div style={{ fontSize: 12, color: "var(--text3)", marginBottom: 10 }}>Avatar liberi · 🔥 Fenice {liberi.fenice ?? 0} · 🏹 Centauro {liberi.centauro ?? 0} · 🦄 Unicorno {liberi.unicorno ?? 0} · 🌱 Garden {liberi.garden ?? 0}</div>}
+      <CardPronte />
       <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "flex-end", marginBottom: 16 }}>
         <div style={{ flex: 2, minWidth: 180 }}><label className="form-label">Nuovo lab (scuola, classe)</label>
           <input className="form-input" value={nuovo.nome} onChange={e => setNuovo(n => ({ ...n, nome: e.target.value }))} placeholder="es. Scuola X · 3A" /></div>
@@ -11490,40 +11562,16 @@ function LunaCard({ st, rpc, lavoro }) {
   const l = st.lab, eq = st.equipaggio || [];
   const [quante, setQuante] = useState(25);
   const per = (c) => eq.filter(e => e.costellazione === c);
-  function stampa(lista) {
-    const w = window.open("", "_blank");
-    if (!w) { alert("Il browser ha bloccato la finestra: consenti i popup."); return; }
-    const card = (e) => {
-      const c = LUNA_COST[e.costellazione];
-      const qr = qrImgFor({ id: e.player_id }, 300);
-      return `<div class="card"><div class="top" style="background:${c.colore};color:${c.testo}">${c.icona} ${c.nome.toUpperCase()}</div>
-        <img class="av" src="${window.location.origin}${e.avatar_url}"/>
-        <div class="nome">${(e.avatar_nome || e.display_name || "").replace(/</g, "&lt;")}</div>
-        <img class="qr" src="${qr}"/>
-        <div class="pin">PIN al primo accesso: <b>1234</b></div></div>`;
-    };
-    w.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>Card · ${l.nome}</title><style>
-      @page{size:A4;margin:8mm} body{font-family:Arial,sans-serif;margin:0}
-      .grid{display:grid;grid-template-columns:repeat(3,1fr);gap:6mm}
-      .card{border:2px solid #101010;border-radius:5mm;overflow:hidden;text-align:center;page-break-inside:avoid;height:88mm;display:flex;flex-direction:column;align-items:center}
-      .top{width:100%;font-weight:900;font-size:13px;padding:2mm 0;letter-spacing:.08em}
-      .av{width:34mm;height:34mm;object-fit:contain;filter:grayscale(1) contrast(1.15);margin-top:2mm}
-      .nome{font-weight:900;font-size:13px;margin:1mm 2mm}
-      .qr{width:28mm;height:28mm}
-      .pin{font-size:9px;margin-top:1mm}
-    </style></head><body><div class="grid">${lista.map(card).join("")}</div>
-    <script>window.onload=()=>setTimeout(()=>window.print(),800)<\/script></body></html>`);
-    w.document.close();
-  }
+  function stampa(lista) { lunaStampaCard(lista, l.nome); }
   return (
     <div>
       <div style={{ display: "flex", gap: 8, alignItems: "flex-end", flexWrap: "wrap", marginBottom: 12 }}>
-        <div><label className="form-label">Quante card generare</label>
+        <div><label className="form-label">Quante card aggiungere</label>
           <input className="form-input" type="number" min={1} max={120} value={quante} onChange={e => setQuante(e.target.value)} style={{ width: 110 }} /></div>
         <button className="btn btn-yellow" disabled={lavoro || l.stato === "chiuso"} onClick={async () => {
-          const r = await rpc("luna_genera_card", { p_lab: l.id, p_quante: Number(quante) }, `Creare ${quante} card (account con PIN 1234, avatar pescati a caso)?`);
-          if (r) addToast(`🃏 ${r.create} card create` + (r.avatar_finiti ? " · ⚠️ avatar finiti" : ""), "ok");
-        }}>🃏 Genera card</button>
+          const r = await rpc("luna_genera_card", { p_lab: l.id, p_quante: Number(quante) }, `Aggiungere ${quante} card a questo lab? Si usano le card pronte delle costellazioni, divise in parti uguali.`);
+          if (r) addToast(`🃏 ${r.create} card aggiunte` + (r.avatar_finiti ? " · ⚠️ card finite" : ""), "ok");
+        }}>🃏 Aggiungi card</button>
         <button className="btn btn-ghost" disabled={!eq.length} onClick={() => stampa(eq)}>🖨️ Stampa tutte ({eq.length})</button>
       </div>
       <div style={{ fontSize: 12, color: "var(--text3)", marginBottom: 10 }}>Ogni card ha avatar in bianco e nero, nome dell'avatar, costellazione e QR. Il ragazzo entra con il QR, PIN 1234, poi sceglie il suo PIN e scrive il suo nome.</div>
