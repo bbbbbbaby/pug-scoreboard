@@ -59,7 +59,7 @@ function localToday() {
 // Fetch della config di visibilità con dedupe: chiamate concorrenti
 // condividono la stessa richiesta (evita doppio fetch al mount).
 // Versione installata su questo dispositivo
-const BUILD = "b82";
+const BUILD = "b83";
 
 // Pulizia totale: scarta il gestore della cache e le copie salvate, poi ricarica.
 async function aggiornaOra() {
@@ -11420,7 +11420,6 @@ function LunaView({ profile }) {
   if (labId) return <LunaLab labId={labId} profile={profile} onIndietro={() => { setLabId(null); caricaLabs(); }} />;
   return (
     <div>
-      <div className="pd-tab-title" style={{ "--pg": "#101010" }}>🌙 Missione Luna</div>
       {errore && <div className="empty" style={{ color: "var(--rosso, #D41323)" }}>⚠️ {errore}</div>}
       {liberi && <div style={{ fontSize: 12, color: "var(--text3)", marginBottom: 10 }}>Avatar liberi · 🔥 Fenice {liberi.fenice ?? 0} · 🏹 Centauro {liberi.centauro ?? 0} · 🦄 Unicorno {liberi.unicorno ?? 0} · 🌱 Garden {liberi.garden ?? 0}</div>}
       <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "flex-end", marginBottom: 16 }}>
@@ -11860,7 +11859,6 @@ function SondaggiView({ profile }) {
   }
   return (
     <div>
-      <div className="pd-tab-title" style={{ "--pg": "#FDEF26" }}>🗳️ Sondaggi</div>
       {errore && <div className="empty" style={{ color: "var(--rosso, #D41323)" }}>⚠️ {errore}</div>}
       {!aperto ? <button className="btn btn-yellow" style={{ marginBottom: 14 }} onClick={() => setAperto(true)}>+ Nuovo sondaggio</button> : (
         <div style={{ border: "3px solid #101010", borderRadius: 16, padding: 14, marginBottom: 16 }}>
@@ -12097,7 +12095,6 @@ function ReportView() {
   }
   return (
     <div>
-      <div className="pd-tab-title" style={{ "--pg": "#A3CFFE" }}>📈 Report settimanale</div>
       <div style={{ display: "flex", gap: 8, alignItems: "flex-end", flexWrap: "wrap", marginBottom: 12 }}>
         <div><label className="form-label">Un giorno della settimana</label><input className="form-input" type="date" value={giorno} onChange={e => setGiorno(e.target.value)} /></div>
         <button className="btn btn-ghost btn-sm" onClick={() => setGiorno(g => new Date(new Date(g + "T12:00:00").getTime() - 7 * 864e5).toISOString().slice(0, 10))}>◀ Prima</button>
