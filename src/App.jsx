@@ -59,7 +59,7 @@ function localToday() {
 // Fetch della config di visibilità con dedupe: chiamate concorrenti
 // condividono la stessa richiesta (evita doppio fetch al mount).
 // Versione installata su questo dispositivo
-const BUILD = "b84";
+const BUILD = "b86";
 
 // Pulizia totale: scarta il gestore della cache e le copie salvate, poi ricarica.
 async function aggiornaOra() {
@@ -11220,7 +11220,7 @@ function BigTopEducatorView({ profile }) {
 const LUNA_COST = {
   fenice:   { nome: "Fenice",   colore: "#D41323", testo: "#fff",    icona: "🔥" },
   centauro: { nome: "Centauro", colore: "#FDEF26", testo: "#101010", icona: "🏹" },
-  unicorno: { nome: "Unicorno", colore: "#FF6DEC", testo: "#101010", icona: "🦄" },
+  unicorno: { nome: "Unicorno", colore: "#C27BC0", testo: "#101010", icona: "🦄" },
 };
 const LUNA_INK = {
   Y: { nome: "Digitalità", prova: "Just Dance", colore: "#FFE600" },
@@ -11414,29 +11414,76 @@ function LunaGiocatore({ profile, bloccato, onNome }) {
 
 // ═══ LATO GIARDINIERI: MISSIONE LUNA ════════════════════════════════
 const CARD_GRUPPO = { ...LUNA_COST, garden: { nome: "Garden", colore: "#339966", testo: "#fff", icona: "🌱" } };
-function lunaStampaCard(lista, titolo) {
+// Tavola A4 con 8 card (2 colonne × 4 righe) + retro, come i mockup dei grafici.
+const CARD_SFONDO = { fenice: "/card/fenice.webp", centauro: "/card/centauro.webp", unicorno: "/card/unicorno.webp", garden: "/card/centauro.webp" };
+function cardNomeLeggibile(s) {
+  return String(s || "").replace(/([a-zà-ÿ])([A-Z])/g, "$1 $2").replace(/([A-Za-z])(\d)/g, "$1 $2").toUpperCase();
+}
+function cardTavolaHtml(lista, titolo, opz = {}) {
+  const esc = (x) => String(x == null ? "" : x).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/"/g, "&quot;");
+  const base = window.location.origin;
+  const W = 89.4, H = 59.35, X = [15.6, 105.0], Y0 = 29.63, DY = 59.395;
+  const pagine = [];
+  for (let i = 0; i < lista.length; i += 8) pagine.push(lista.slice(i, i + 8));
+  const segni = () => {
+    const xs = [X[0], X[1], X[1] + W], ys = [0, 1, 2, 3, 4].map(k => Y0 + k * DY);
+    return xs.map(x => `<i class="v" style="left:${x}mm;top:5mm"></i><i class="v" style="left:${x}mm;top:${Y0 + 4 * DY + 2}mm"></i>`).join("")
+      + ys.map(y => `<i class="h" style="top:${y}mm;left:4mm"></i><i class="h" style="top:${y}mm;left:${X[1] + W + 2}mm"></i>`).join("");
+  };
+  const pos = (k, retro) => {
+    const col = k % 2, riga = Math.floor(k / 2);
+    const x = retro ? X[1 - col] : X[col]; // fronte/retro sul lato lungo
+    return `left:${x}mm;top:${Y0 + riga * DY}mm`;
+  };
+  const fronte = (e, k) => {
+    const g = e.costellazione || e.gruppo || "garden";
+    return `<div class="card" style="${pos(k, false)};background-image:url('${base}${CARD_SFONDO[g] || CARD_SFONDO.garden}')">
+      <div class="av"><img src="${base}${esc(e.avatar_url)}"${opz.bn ? ' style="filter:grayscale(1) contrast(1.15)"' : ""}/></div>
+      <div class="nome"><span>${esc(cardNomeLeggibile(e.avatar_nome || e.display_name))}</span></div>
+      <div class="qr"><img src="${qrImgFor({ id: e.player_id }, 400)}"/></div>
+    </div>`;
+  };
+  const retro = (e, k) => `<div class="card" style="${pos(k, true)};background-image:url('${base}/card/retro.webp')"></div>`;
+  const html = pagine.map(p =>
+    `<section class="pag">${segni()}${p.map(fronte).join("")}</section><section class="pag">${segni()}${p.map(retro).join("")}</section>`
+  ).join("");
+  return `<!doctype html><html><head><meta charset="utf-8"><title>Card · ${esc(titolo)}</title>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Audiowide&display=block" rel="stylesheet">
+<style>
+  @page{size:A4;margin:0} *{box-sizing:border-box} html,body{margin:0;padding:0}
+  .pag{position:relative;width:210mm;height:297mm;overflow:hidden;page-break-after:always;break-after:page}
+  .pag:last-child{page-break-after:auto;break-after:auto}
+  .card{position:absolute;width:${W}mm;height:${H}mm;background-size:100% 100%;background-repeat:no-repeat}
+  .av{position:absolute;left:5.49%;top:7.85%;width:36.36%;height:73.04%;display:flex;align-items:flex-end;justify-content:center;overflow:visible}
+  .av img{flex:none;width:118%;height:auto;max-height:110%;object-fit:contain;object-position:center bottom}
+  .nome{position:absolute;left:45.9%;top:13.8%;width:49.5%;height:26.5%;display:flex;align-items:center;overflow:hidden}
+  .nome span{font-family:'Audiowide',Arial,sans-serif;color:#101010;line-height:1.02;font-size:7mm;letter-spacing:.02em;word-break:normal;overflow-wrap:normal}
+  .qr{position:absolute;left:71.2%;top:46.8%;width:22.54%;height:33.95%;display:flex;align-items:center;justify-content:center;padding:1.3mm}
+  .qr img{width:100%;height:100%;image-rendering:pixelated}
+  i.v{position:absolute;width:0;height:22mm;border-left:.25mm solid #000}
+  i.h{position:absolute;height:0;width:9.5mm;border-top:.25mm solid #000}
+  @media screen{body{background:#888}.pag{background:#fff;margin:10px auto;box-shadow:0 2px 10px rgba(0,0,0,.4)}}
+</style></head><body>${html}
+<script>
+(async function(){
+  try { await document.fonts.ready; } catch(e) {}
+  document.querySelectorAll('.nome').forEach(function(box){
+    var s = box.querySelector('span'); var f = 7;
+    while (f > 2.6 && (s.scrollWidth > box.clientWidth + 1 || s.offsetHeight > box.clientHeight + 1)) { f -= 0.25; s.style.fontSize = f + 'mm'; }
+  });
+  var imgs = Array.prototype.slice.call(document.images);
+  await Promise.all(imgs.map(function(im){ return im.complete ? 0 : new Promise(function(r){ im.onload = im.onerror = r; }); }));
+  var bg = ${JSON.stringify(Object.values(CARD_SFONDO).concat(["/card/retro.webp"]))};
+  await Promise.all(bg.map(function(u){ return new Promise(function(r){ var i = new Image(); i.onload = i.onerror = r; i.src = '${base}' + u; }); }));
+  setTimeout(function(){ window.print(); }, 300);
+})();
+<\/script></body></html>`;
+}
+function lunaStampaCard(lista, titolo, opz = {}) {
   const w = window.open("", "_blank");
   if (!w) { alert("Il browser ha bloccato la finestra: consenti i popup."); return; }
-  const card = (e) => {
-    const c = CARD_GRUPPO[e.costellazione || e.gruppo] || CARD_GRUPPO.garden;
-    const qr = qrImgFor({ id: e.player_id }, 300);
-    return `<div class="card"><div class="top" style="background:${c.colore};color:${c.testo}">${c.icona} ${c.nome.toUpperCase()}</div>
-      <img class="av" src="${window.location.origin}${e.avatar_url}"/>
-      <div class="nome">${(e.avatar_nome || e.display_name || "").replace(/</g, "&lt;")}</div>
-      <img class="qr" src="${qr}"/>
-      <div class="pin">PIN al primo accesso: <b>1234</b></div></div>`;
-  };
-  w.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>Card · ${String(titolo || "").replace(/</g, "&lt;")}</title><style>
-    @page{size:A4;margin:8mm} body{font-family:Arial,sans-serif;margin:0}
-    .grid{display:grid;grid-template-columns:repeat(3,1fr);gap:6mm}
-    .card{border:2px solid #101010;border-radius:5mm;overflow:hidden;text-align:center;page-break-inside:avoid;height:88mm;display:flex;flex-direction:column;align-items:center}
-    .top{width:100%;font-weight:900;font-size:13px;padding:2mm 0;letter-spacing:.08em}
-    .av{width:34mm;height:34mm;object-fit:contain;filter:grayscale(1) contrast(1.15);margin-top:2mm}
-    .nome{font-weight:900;font-size:13px;margin:1mm 2mm}
-    .qr{width:28mm;height:28mm}
-    .pin{font-size:9px;margin-top:1mm}
-  </style></head><body><div class="grid">${lista.map(card).join("")}</div>
-  <script>window.onload=()=>setTimeout(()=>window.print(),1200)<\/script></body></html>`);
+  w.document.write(cardTavolaHtml(lista, titolo, opz));
   w.document.close();
 }
 
@@ -11450,7 +11497,7 @@ function CardPronte() {
     setLavoro("");
     if (error) { addToast("❌ " + lunaErr(error), "error"); return; }
     if (!data?.length) { addToast("Nessuna card libera in questo gruppo", "error"); return; }
-    lunaStampaCard(data, "Card " + CARD_GRUPPO[g].nome);
+    lunaStampaCard(data, "Card " + CARD_GRUPPO[g].nome, { bn: g !== "garden" });
   }
   if (!cont || !Object.keys(cont).length) return null;
   return (
@@ -11562,7 +11609,7 @@ function LunaCard({ st, rpc, lavoro }) {
   const l = st.lab, eq = st.equipaggio || [];
   const [quante, setQuante] = useState(25);
   const per = (c) => eq.filter(e => e.costellazione === c);
-  function stampa(lista) { lunaStampaCard(lista, l.nome); }
+  function stampa(lista) { lunaStampaCard(lista, l.nome, { bn: true }); }
   return (
     <div>
       <div style={{ display: "flex", gap: 8, alignItems: "flex-end", flexWrap: "wrap", marginBottom: 12 }}>
