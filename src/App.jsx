@@ -59,7 +59,7 @@ function localToday() {
 // Fetch della config di visibilità con dedupe: chiamate concorrenti
 // condividono la stessa richiesta (evita doppio fetch al mount).
 // Versione installata su questo dispositivo
-const BUILD = "b81";
+const BUILD = "b82";
 
 // Pulizia totale: scarta il gestore della cache e le copie salvate, poi ricarica.
 async function aggiornaOra() {
@@ -2203,6 +2203,8 @@ body:not(.light){--text2:rgba(255,255,255,.86);--text3:rgba(255,255,255,.7)}
 // ─── UTILS ────────────────────────────────────────────────
 
 function Avatar({ url, emoji, size = 40 }) {
+  const lunaMap = useLunaMap();
+  if (url && lunaMap && lunaMap[url] !== undefined) return <LunaAvatar url={url} inks={lunaMap[url]} size={size} tondo />;
   if (url) return <img src={url} alt="" style={{ width: size, height: size, borderRadius: "50%", objectFit: "cover" }}/>;
   return <span style={{ fontSize: size * 0.52 }}>{emoji || "🌱"}</span>;
 }
@@ -2499,7 +2501,7 @@ function AvatarPicker({ selected, onSelect, squadFilter }) {
             const isSel = selected === url;
             return (
               <div key={name} className={`av-picker-item ${isSel?"sel":""}`} onClick={()=>onSelect(isSel ? "" : url)}>
-                <img src={url} alt={name}
+                <img src={url} alt={name} loading="lazy" decoding="async" width={52} height={52}
                   style={{width:52,height:52,objectFit:"contain",display:"block"}}
                   onError={e=>{e.target.src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 52 52'%3E%3Crect width='52' height='52' fill='%23333'/%3E%3Ctext x='26' y='34' text-anchor='middle' font-size='24'%3E🌱%3C/text%3E%3C/svg%3E";}}/>
                 <span>{name.replace(/^[agvn]_/,"")}</span>
@@ -3482,12 +3484,26 @@ function Login({ onLogin }) {
     else setTimeout(() => setLeafTaps(0), 2000);
   }
 
+  // Oltre i primi 300 nomi: cerca anche direttamente nel database
+  const [remoti, setRemoti] = useState([]);
+  useEffect(() => {
+    const q = debouncedSearch.trim().replace(/[^\p{L}\p{N} _-]/gu, "");
+    if (q.length < 2) { setRemoti([]); return; }
+    let vivo = true;
+    sb.from("profiles").select("id,display_name,first_name,avatar_url,squad_id,squads(name)")
+      .eq("role","player").neq("display_name","AppConfig")
+      .or(`display_name.ilike.%${q}%,first_name.ilike.%${q}%`)
+      .order("display_name").limit(40)
+      .then(({ data }) => { if (vivo) setRemoti(data || []); }, () => {});
+    return () => { vivo = false; };
+  }, [debouncedSearch]);
+
   // Mostra giocatori solo se l'utente ha digitato almeno 2 lettere
   const filtered = debouncedSearch.length >= 2
-    ? players.filter(p =>
+    ? [...players.filter(p =>
         p.display_name.toLowerCase().includes(debouncedSearch.toLowerCase()) ||
         (p.first_name||"").toLowerCase().includes(debouncedSearch.toLowerCase())
-      )
+      ), ...remoti].filter((p, i, arr) => arr.findIndex(x => x.id === p.id) === i)
     : [];
 
   async function loginPlayer() {
@@ -3672,6 +3688,8 @@ function PlayersView({ sectionColors, setSectionColors, profile }) {
   const [loading, setLoading] = useState(true);
   const loadingRef = useRef(false);
   const [batchXp, setBatchXp] = useState(10);
+  const [batchMsg, setBatchMsg] = useState("");
+  const [bonusMsg, setBonusMsg] = useState("");
   const [batchCoin, setBatchCoin] = useState(5);
   const [msg, setMsg] = useState("");
   const [editPlayer, setEditPlayer] = useState(null);
@@ -3842,25 +3860,14 @@ function PlayersView({ sectionColors, setSectionColors, profile }) {
   async function applyBatch() {
     if (!selected.size) return;
     if (!confirm("Assegnare " + batchXp + " XP e " + batchCoin + " Coin a " + selected.size + " giocatori selezionati?")) return;
-    await Promise.all([...selected].map(async (id) => {
+    const ids = [...selected];
+    const r = await premiaGiocatori(ids, { xp: Number(batchXp), coin: Number(batchCoin), messaggio: batchMsg, motivo: "batch", attore: profile });
+    if (r.errore) { setMsg("❌ " + r.errore); return; }
+    await Promise.all(ids.map(async (id) => {
       const p = players.find(x => x.id === id);
-      if (!p) return;
-      // RPC atomica: 1 query al posto di 3-4, niente aggiornamenti persi
-      const { data: res, error } = await sb.rpc("award_xp", {
-        p_player_id: id,
-        p_xp: Number(batchXp),
-        p_coin: Number(batchCoin),
-        p_reason: "batch",
-        p_log_title: "Assegnazione batch",
-      });
-      if (error) return;
-      const newXp = res?.xp ?? (p.xp + Number(batchXp));
-      const leveled = await checkLevelUp(id, p.xp, newXp);
-      if (!leveled && Number(batchXp) > 0) {
-        sendPush(id, "⭐ Hai ricevuto XP!", `+${batchXp} XP e +${batchCoin} Coin!`).catch(()=>{});
-      }
+      if (p && Number(batchXp) > 0) await checkLevelUp(id, p.xp, (p.xp || 0) + Number(batchXp)).catch(() => {});
     }));
-    logGardener(profile, "punti", "+" + batchXp + " XP e +" + batchCoin + " Coin a " + selected.size + " giocatori", { ids: [...selected], xp: Number(batchXp), coin: Number(batchCoin) });
+    setBatchMsg("");
     setMsg(`+${batchXp} XP e +${batchCoin} coin assegnati a ${selected.size} giocatori`);
     setSelected(new Set()); load();
     setTimeout(() => setMsg(""), 3000);
@@ -3927,13 +3934,18 @@ function PlayersView({ sectionColors, setSectionColors, profile }) {
   async function createPlayer() {
     setCreatePlayerErr("");
     if (!newPlayer.display_name.trim()) { setCreatePlayerErr("Inserisci il nickname"); return; }
+    // Avatar: se non è stato scelto, ne pesca uno libero a caso tra i nuovi
+    let avatarScelto = newPlayer.avatar_url || null;
+    if (!avatarScelto) {
+      try { const { data: av } = await sb.rpc("avatar_pesca", { p_gruppo: "garden" }); if (av?.avatar_url) avatarScelto = av.avatar_url; } catch (_) {}
+    }
     // La edge function crea profilo + utente Auth insieme (con rollback)
     const r = await playerAdmin("create_player", {
       display_name: newPlayer.display_name.trim(),
       first_name: newPlayer.first_name.trim() || null,
       pin: newPlayer.pin || "1234",
       squad_id: newPlayer.squad_id || null,
-      avatar_url: newPlayer.avatar_url || null,
+      avatar_url: avatarScelto,
     });
     if (r?.error) { setCreatePlayerErr("Errore: " + r.error); return; }
     // XP/coin iniziali (se impostati) con un update successivo
@@ -4001,6 +4013,9 @@ function PlayersView({ sectionColors, setSectionColors, profile }) {
             <button className="btn btn-yellow btn-sm" onClick={applyBatch}>Assegna</button>
             <button className="btn btn-ghost btn-sm" onClick={() => setSelected(new Set())}>Annulla</button>
           </div>
+          <textarea className="form-input" rows={2} maxLength={500} value={batchMsg} onChange={e => setBatchMsg(e.target.value)}
+            placeholder="💬 Messaggio per i giocatori (facoltativo): arriva con i punti e in Messaggi"
+            style={{ marginTop: 8, width: "100%", resize: "vertical" }} />
         </div>
       )}
 
@@ -4133,15 +4148,17 @@ function PlayersView({ sectionColors, setSectionColors, profile }) {
             <div style={{ display: "flex", gap: 8, justifyContent: "center", margin: "10px 0" }}>
               {[5, 10, 25].map(v => (
                 <button key={v} className="btn btn-yellow" style={{ flex: 1 }} onClick={async () => {
-                  const p = xpTarget; setXpTarget(null); setAzione("⏳ " + p.display_name + "…");
-                  const r = await xpRapido(p.id, v, profile).catch(e => ({ errore: e.message }));
+                  const p = xpTarget; const m = bonusMsg; setXpTarget(null); setBonusMsg(""); setAzione("⏳ " + p.display_name + "…");
+                  const r = await xpRapido(p.id, v, profile, m).catch(e => ({ errore: e.message }));
                   if (r.errore) { setAzione("❌ " + r.errore); return; }
                   setPlayers(prev => prev.map(x => x.id === p.id ? { ...x, xp: r.nuovoXp } : x));
                   setAzione("⭐ " + p.display_name + " · +" + v + " XP"); playPixel("xp");
                 }}>+{v}</button>
               ))}
             </div>
-            <button className="btn btn-ghost btn-sm" onClick={() => setXpTarget(null)}>Annulla</button>
+            <textarea className="form-input" rows={2} maxLength={500} value={bonusMsg} onChange={e => setBonusMsg(e.target.value)}
+              placeholder="💬 Messaggio (facoltativo)" style={{ width: "100%", marginBottom: 8, resize: "vertical" }} />
+            <button className="btn btn-ghost btn-sm" onClick={() => { setXpTarget(null); setBonusMsg(""); }}>Annulla</button>
           </div>
         </div>
       )}
@@ -5576,14 +5593,17 @@ function ActivitiesView({ sectionColors, setSectionColors }) {
   );
 }
 
-function BadgesView({ sectionColors, setSectionColors }) {
+function BadgesView({ sectionColors, setSectionColors, profile }) {
   const [badges, setBadges] = useState([]);
   const [players, setPlayers] = useState([]);
   const [loading, setLoading] = useState(true);
   const [showAssign, setShowAssign] = useState(null);
   const [showCreate, setShowCreate] = useState(false);
   const [customizing, setCustomizing] = useState(false);
-  const [assignTarget, setAssignTarget] = useState("");
+  const [assignTargets, setAssignTargets] = useState(new Set());
+  const [assignCerca, setAssignCerca] = useState("");
+  const [assignMsg, setAssignMsg] = useState("");
+  const [assignLavoro, setAssignLavoro] = useState(false);
   const [assignXp, setAssignXp] = useState(0);
   const [assignCoin, setAssignCoin] = useState(0);
   const [newBadge, setNewBadge] = useState({ name: "", description: "", link: "", xp_default: 20, coin_default: 10, image_url: null });
@@ -5594,30 +5614,26 @@ function BadgesView({ sectionColors, setSectionColors }) {
   const load = useCallback(async () => {
     const [{ data: b }, { data: p }] = await Promise.all([
       sb.from("badges").select("*").order("created_at", { ascending: false }),
-      sb.from("profiles").select("id,display_name,xp,coin").eq("role","player").order("display_name"),
+      sb.from("profiles").select("id,display_name,first_name,xp,coin,avatar_url").eq("role","player").order("display_name").limit(2000),
     ]);
     setBadges(b || []); setPlayers(p || []); setLoading(false);
   }, []);
 
   useEffect(() => { load(); }, [load]);
 
+  // Badge a uno o più giocatori: badge, XP, Coin e messaggio in un colpo solo (server)
   async function assignBadge() {
-    if (!assignTarget || !showAssign) return;
+    if (!assignTargets.size || !showAssign || assignLavoro) return;
     const badge = badges.find(b => b.id === showAssign);
-    if (!confirm("Assegnare il badge \u201c" + (badge?.name || badge?.title || "") + "\u201d con " + assignXp + " XP?")) return;
-    logGardener(profile, "badge", "Badge \u201c" + (badge?.name || badge?.title || "") + "\u201d assegnato (+" + assignXp + " XP)", { ids: [assignTarget], badge_id: showAssign, xp: Number(assignXp) });
-    // 1. Registra il badge — se fallisce, lo dice (prima falliva in silenzio)
-    const { error: insErr } = await sb.from("player_badges").insert({ player_id: assignTarget, badge_id: showAssign, xp_awarded: Number(assignXp), coin_awarded: Number(assignCoin) });
-    if (insErr) { addToast("❌ Badge non assegnato: " + insErr.message, "error"); return; }
-    // 2. XP/Coin in transazione atomica lato server (traccia anche xp_history)
-    const { error: xpErr } = await sb.rpc("award_xp", { p_player_id: assignTarget, p_xp: Number(assignXp), p_coin: Number(assignCoin), p_reason: "badge", p_log_title: null });
-    if (xpErr) { addToast("❌ Badge registrato ma XP non assegnati: " + xpErr.message + " — prova logout/login", "error"); return; }
-    // 3. Solo ora notifica e push (dopo che badge e XP sono davvero a posto)
-    await sb.from("notifications").insert({ user_id: assignTarget, type: "badge_assigned", title: `Badge: ${badge?.name}`, body: `+${assignXp} XP, +${assignCoin} Coin` });
-    sendPush(assignTarget, `🎖️ Badge: ${badge?.name}`, `Hai guadagnato +${assignXp} XP e +${assignCoin} Coin!`).catch(()=>{});
+    const nome = badge?.name || badge?.title || "";
+    if (!confirm("Assegnare il badge \u201c" + nome + "\u201d a " + assignTargets.size + " giocator" + (assignTargets.size === 1 ? "e" : "i") + " con " + assignXp + " XP e " + assignCoin + " Coin?")) return;
+    setAssignLavoro(true);
+    const r = await premiaGiocatori([...assignTargets], { xp: Number(assignXp), coin: Number(assignCoin), badgeId: showAssign, badgeNome: nome, messaggio: assignMsg, motivo: "badge", attore: profile });
+    setAssignLavoro(false);
+    if (r.errore) { addToast("❌ Badge non assegnato: " + r.errore, "error"); return; }
     playPixel("badge");
-    addToast("🎖️ Badge assegnato!", "ok");
-    setShowAssign(null);
+    addToast(r.falliti ? `🎖️ Badge a ${r.fatti} · ⚠️ ${r.falliti} non riusciti (forse lo avevano già)` : `🎖️ Badge assegnato a ${r.fatti}!`, r.falliti ? "error" : "ok");
+    setShowAssign(null); setAssignTargets(new Set()); setAssignMsg(""); setAssignCerca("");
   }
 
   async function createBadge() {
@@ -5642,7 +5658,7 @@ function BadgesView({ sectionColors, setSectionColors }) {
           {badges.map(b => (
             <div key={b.id} className="badge-card">
               <button className="delete-btn" onClick={e => { e.stopPropagation(); deleteBadge(b.id); }}>✕</button>
-              <div onClick={() => { setShowAssign(b.id); setAssignXp(b.xp_default); setAssignCoin(b.coin_default); }}>
+              <div onClick={() => { setShowAssign(b.id); setAssignXp(b.xp_default); setAssignCoin(b.coin_default); setAssignTargets(new Set()); setAssignMsg(""); setAssignCerca(""); }}>
                 {b.image_url ? <img className="badge-img" src={b.image_url} alt={b.name} /> : <span className="badge-emoji">🎖️</span>}
                 <div className="badge-name">{b.name}</div>
                 <div className="badge-pts">+{b.xp_default} XP</div>
@@ -5661,18 +5677,41 @@ function BadgesView({ sectionColors, setSectionColors }) {
               {badges.find(b => b.id === showAssign)?.image_url ? <img src={badges.find(b => b.id === showAssign).image_url} style={{ width: 76, height: 76, borderRadius: 12, objectFit: "contain", border: "3px solid #101010" }} alt="" /> : <span style={{ fontSize: 48 }}>🎖️</span>}
               <div style={{ fontFamily: "'Funnel Display'", fontSize: 20, fontWeight: 900, textTransform: "uppercase", color: "var(--text)", marginTop: 6 }}>{badges.find(b => b.id === showAssign)?.name}</div>
             </div>
-            <div className="form-group"><label className="form-label">Giocatore</label>
-              <select value={assignTarget} onChange={e => setAssignTarget(e.target.value)}>
-                <option value="">Seleziona…</option>
-                {players.map(p => <option key={p.id} value={p.id}>{p.display_name}</option>)}
-              </select>
-            </div>
+            {(() => {
+              const q = assignCerca.trim().toLowerCase();
+              const lista = q.length >= 1 ? players.filter(p => (p.display_name || "").toLowerCase().includes(q) || (p.first_name || "").toLowerCase().includes(q)) : players;
+              const tutti = lista.length > 0 && lista.every(p => assignTargets.has(p.id));
+              const toggle = (id) => setAssignTargets(prev => { const n = new Set(prev); n.has(id) ? n.delete(id) : n.add(id); return n; });
+              return (
+                <div className="form-group">
+                  <label className="form-label">Giocatori · {assignTargets.size} selezionat{assignTargets.size === 1 ? "o" : "i"}</label>
+                  <div style={{ display: "flex", gap: 6, marginBottom: 6 }}>
+                    <input className="form-input" value={assignCerca} onChange={e => setAssignCerca(e.target.value)} placeholder="🔍 Cerca…" style={{ flex: 1 }} />
+                    <button className="btn btn-ghost btn-xs" onClick={() => setAssignTargets(prev => { const n = new Set(prev); lista.forEach(p => tutti ? n.delete(p.id) : n.add(p.id)); return n; })}>{tutti ? "Togli tutti" : "Tutti"}</button>
+                  </div>
+                  <div style={{ maxHeight: 200, overflowY: "auto", border: "1px solid var(--border, rgba(127,127,127,.25))", borderRadius: 10, padding: 4 }}>
+                    {lista.slice(0, 400).map(p => (
+                      <label key={p.id} style={{ display: "flex", alignItems: "center", gap: 8, padding: "5px 6px", cursor: "pointer", borderRadius: 8, background: assignTargets.has(p.id) ? "rgba(253,239,38,.15)" : "transparent" }}>
+                        <input type="checkbox" checked={assignTargets.has(p.id)} onChange={() => toggle(p.id)} />
+                        <span style={{ fontSize: 13, fontWeight: 700 }}>{p.display_name}</span>
+                        {p.first_name && <span style={{ fontSize: 11, color: "var(--text3)" }}>{p.first_name}</span>}
+                      </label>
+                    ))}
+                    {lista.length === 0 && <div style={{ fontSize: 12, color: "var(--text3)", padding: 8 }}>Nessun giocatore.</div>}
+                  </div>
+                </div>
+              );
+            })()}
             <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
               <div className="form-group"><label className="form-label">XP</label><input className="form-input" type="number" value={assignXp} onChange={e => setAssignXp(e.target.value)} /></div>
               <div className="form-group"><label className="form-label">Coin</label><input className="form-input" type="number" value={assignCoin} onChange={e => setAssignCoin(e.target.value)} /></div>
             </div>
+            <div className="form-group"><label className="form-label">💬 Messaggio (facoltativo)</label>
+              <textarea className="form-input" rows={2} maxLength={500} value={assignMsg} onChange={e => setAssignMsg(e.target.value)}
+                placeholder="Arriva con il badge e in Messaggi" style={{ width: "100%", resize: "vertical" }} />
+            </div>
             <div style={{ display: "flex", gap: 8 }}>
-              <button className="btn btn-primary" style={{ flex: 1 }} onClick={assignBadge} disabled={!assignTarget}>Assegna</button>
+              <button className="btn btn-primary" style={{ flex: 1 }} onClick={assignBadge} disabled={!assignTargets.size || assignLavoro}>{assignLavoro ? "⏳…" : "Assegna" + (assignTargets.size > 1 ? " a " + assignTargets.size : "")}</button>
               <button className="btn btn-ghost btn-sm" onClick={() => setShowAssign(null)}>Annulla</button>
             </div>
           </div>
@@ -8514,6 +8553,7 @@ function PlayerDashboard({ profile, onLogout, sectionColors }) {
     visConfig.lab !== false ? ["attivita","⚡","Lab"] : null,
     visConfig.bigtop !== false ? ["bigtop","🎪","BIG TOP"] : null,
     visConfig.messaggi !== false ? ["messaggi","💬","Messaggi"] : null,
+    visConfig.sondaggi !== false ? ["sondaggio","🗳️","Sondaggi"] : null,
     ["notifiche","🔔","Notifiche"],
   ].filter(Boolean);
 
@@ -8526,6 +8566,7 @@ function PlayerDashboard({ profile, onLogout, sectionColors }) {
     attivita:   '#339966',
     bigtop:     '#D41323',
     messaggi:   '#FF6DEC',
+    sondaggio:  '#FDEF26',
     notifiche:  '#A3CFFE',
   };
   const NIGHT_BG = '#0d0d0d';
@@ -8584,6 +8625,8 @@ function PlayerDashboard({ profile, onLogout, sectionColors }) {
           if(dx<0&&ci<ts.length-1)setTab(ts[ci+1]);
           else if(dx>0&&ci>0)setTab(ts[ci-1]);
         }}>
+
+        <LunaGiocatore profile={profile} />
 
         {/* ── PROFILO ── */}
         {tab === "profilo" && fullProfile && (
@@ -8943,6 +8986,8 @@ function PlayerDashboard({ profile, onLogout, sectionColors }) {
           </div>
         )}
 
+        {tab === "sondaggio" && <SondaggiGiocatore profile={profile} />}
+
         {/* ── MESSAGGI ── */}
         {tab === "messaggi" && (
           <div>
@@ -9016,13 +9061,15 @@ function PlayerDashboard({ profile, onLogout, sectionColors }) {
             )}
           </div>
             {notifications.length === 0 ? <div className="empty">Nessuna notifica.</div> : notifications.map(n => {
-              const icons = { badge_assigned: "🎖️", booking_confirmed: "✅", booking_rejected: "❌", new_activity: "⚡", level_up: "🆙", new_message: "💬", reaction: "💥", xoxo: "🆚", educator_msg: "💬", bigtop: "🎪" };
+              const icons = { badge_assigned: "🎖️", booking_confirmed: "✅", booking_rejected: "❌", new_activity: "⚡", level_up: "🆙", new_message: "💬", reaction: "💥", xoxo: "🆚", educator_msg: "💬", bigtop: "🎪", punti: "⭐", sondaggio: "🗳️" };
               return (
                 <div key={n.id} className="notif-item" style={{cursor:"pointer"}} onClick={()=>{
                   if(!n.read_at){ sb.from("notifications").update({read_at:new Date().toISOString()}).eq("id",n.id).then(()=>{}); setNotifications(ns=>ns.map(x=>x.id===n.id?{...x,read_at:new Date().toISOString()}:x)); }
                   const t=n.type;
                   if(t==="reaction") setTab("social");
                   else if(t==="xoxo"){ setGamesTab("xoxo"); setShowGames(true); setTab("profilo"); }
+                  else if(t==="sondaggio") setTab("sondaggio");
+                  else if(t==="punti") setTab(n.message_id ? "messaggi" : "profilo");
                   else if(t==="educator_msg"||t==="new_message"||t==="message") setTab("messaggi");
                   else if(t==="booking_confirmed"||t==="booking_rejected"||t==="bigtop") setTab("bigtop");
                   else setTab("profilo");
@@ -9123,16 +9170,36 @@ async function presenzaOggi(playerId, attore) {
   return { ok: true, nome: p.display_name, xp, coin, nuovoXp, nuovoCoin };
 }
 
-async function xpRapido(playerId, xp, attore) {
+async function xpRapido(playerId, xp, attore, messaggio) {
   const { data: p } = await sb.from("profiles").select("id,display_name,xp").eq("id", playerId).maybeSingle();
   if (!p) return { errore: "Giocatore non trovato" };
-  const nuovoXp = Math.max(0, (p.xp || 0) + xp);
-  const { error } = await sb.from("profiles").update({ xp: nuovoXp }).eq("id", playerId);
-  if (error) return { errore: error.message };
-  logXPGain(playerId, xp, nuovoXp, "bonus").catch(() => {});
-  logGardener(attore, "punti", "+" + xp + " XP a " + (p.display_name || "un giocatore"), { ids: [playerId], xp: Number(xp), coin: 0 });
-  sendPush(playerId, "⭐ Bonus!", `+${xp} XP dai Giardinieri`).catch(() => {});
+  const r = await premiaGiocatori([playerId], { xp: Number(xp), coin: 0, messaggio, motivo: "bonus", attore, silenzioso: true });
+  if (r.errore) return { errore: r.errore };
+  const nuovoXp = Math.max(0, (p.xp || 0) + Number(xp));
+  sendPush(playerId, "⭐ Bonus!", `+${xp} XP dai Giardinieri` + (messaggio && messaggio.trim() ? " · " + messaggio.trim().slice(0, 60) : "")).catch(() => {});
   return { ok: true, nuovoXp };
+}
+
+// Premi a uno o più giocatori: badge (facoltativo), XP, Coin e messaggio.
+// Tutto in una sola chiamata al server (migrazione 047): niente badge senza punti.
+async function premiaGiocatori(ids, { xp = 0, coin = 0, badgeId = null, badgeNome = "", messaggio = "", motivo = "bonus", attore = null, silenzioso = false } = {}) {
+  const testo = (messaggio || "").trim();
+  const { data, error } = await sb.rpc("pug_premia", {
+    p_player_ids: ids, p_xp: Number(xp) || 0, p_coin: Number(coin) || 0,
+    p_badge_id: badgeId, p_messaggio: testo || null, p_motivo: motivo,
+  });
+  if (error) return { errore: /could not find|does not exist|schema cache/i.test(error.message || "") ? "manca la migrazione 047 nel database" : error.message };
+  if (data && data.error) return { errore: data.error };
+  const okIds = (data?.dettaglio || []).filter(d => d.ok).map(d => d.player_id);
+  if (!silenzioso && okIds.length) {
+    const titolo = badgeId ? "🎖️ Badge: " + badgeNome : "⭐ Hai ricevuto punti!";
+    const corpo = [xp ? "+" + xp + " XP" : "", coin ? "+" + coin + " Coin" : ""].filter(Boolean).join(" e ") + (testo ? " · " + testo.slice(0, 60) : "");
+    sendPushToAll(okIds, titolo, corpo || titolo).catch(() => {});
+  }
+  logGardener(attore, badgeId ? "badge" : "punti",
+    (badgeId ? "Badge “" + badgeNome + "” a " : "+" + xp + " XP e +" + coin + " Coin a ") + okIds.length + " giocatori" + (testo ? " con messaggio" : ""),
+    { ids: okIds, badge_id: badgeId, xp: Number(xp) || 0, coin: Number(coin) || 0 });
+  return { ok: true, fatti: data?.fatti || 0, falliti: data?.falliti || 0 };
 }
 
 function RicercaRapida({ onClose }) {
@@ -11139,14 +11206,936 @@ function BigTopEducatorView({ profile }) {
   );
 }
 
+// ═══════════════════════════════════════════════════════════════════
+// MISSIONE LUNA · SONDAGGI · REPORT SETTIMANALE   (migrazione 047)
+// ═══════════════════════════════════════════════════════════════════
+
+const LUNA_COST = {
+  fenice:   { nome: "Fenice",   colore: "#D41323", testo: "#fff",    icona: "🔥" },
+  centauro: { nome: "Centauro", colore: "#FDEF26", testo: "#101010", icona: "🏹" },
+  unicorno: { nome: "Unicorno", colore: "#FF6DEC", testo: "#101010", icona: "🦄" },
+};
+const LUNA_INK = {
+  Y: { nome: "Digitalità", prova: "Just Dance", colore: "#FFE600" },
+  M: { nome: "Emotività",  prova: "Carte",      colore: "#FF00A0" },
+  C: { nome: "Fisicità",   prova: "Twister",    colore: "#00B4F0" },
+};
+const LUNA_FASI = [
+  ["terra",    "🌍 Sulla Terra"],
+  ["partenza", "🚀 Partenza"],
+  ["luna",     "🌙 Sulla Luna"],
+  ["ritorno",  "🏠 Ritorno"],
+  ["arresto",  "🚨 Bad Surprise"],
+  ["puzzle",   "🧩 Mega puzzle"],
+  ["processo", "⚖️ Luna Legal Forum"],
+  ["liberi",   "🕊️ Liberi"],
+];
+const lunaFase = (f) => (LUNA_FASI.find(x => x[0] === f) || [f, f])[1];
+// Metodo di colorazione: si cambia qui ("riempie" | "satura")
+const LUNA_METODO = "riempie";
+const lunaErr = (e) => /could not find|does not exist|schema cache/i.test((e && e.message) || "") ? "manca la migrazione 047 nel database" : ((e && e.message) || String(e));
+
+// ── Avatar in missione: elenco condiviso (indirizzo avatar → inchiostri) ──
+const lunaStore = { map: {}, listeners: new Set(), timer: null };
+function lunaApplicaCss(map) {
+  try {
+    let el = document.getElementById("luna-css");
+    if (!el) { el = document.createElement("style"); el.id = "luna-css"; document.head.appendChild(el); }
+    // Le immagini "semplici" dell'app: più inchiostri = meno grigio
+    el.textContent = Object.entries(map).map(([url, ink]) => {
+      const g = Math.max(0, 1 - (String(ink || "").length / 3));
+      const safe = String(url).replace(/["\\]/g, "");
+      return `img[src$="${safe}"]:not(.luna-ok){filter:grayscale(${g.toFixed(2)}) contrast(${(1 + g * 0.15).toFixed(2)})}`;
+    }).join("\n");
+  } catch (_) {}
+}
+async function lunaAggiorna() {
+  try {
+    const { data, error } = await sb.rpc("luna_in_missione");
+    if (error) return;
+    lunaStore.map = data || {};
+    lunaApplicaCss(lunaStore.map);
+    lunaStore.listeners.forEach(fn => { try { fn(lunaStore.map); } catch (_) {} });
+  } catch (_) {}
+}
+function lunaAvvia() {
+  if (lunaStore.timer) return;
+  lunaAggiorna();
+  lunaStore.timer = setInterval(() => { if (document.visibilityState !== "hidden") lunaAggiorna(); }, 30000);
+}
+function useLunaMap() {
+  const [m, setM] = useState(lunaStore.map);
+  useEffect(() => { lunaStore.listeners.add(setM); return () => lunaStore.listeners.delete(setM); }, []);
+  return m;
+}
+
+// ── Avatar che si colora: B/N (solo K) → pieno con i tre inchiostri ──
+function LunaAvatar({ url, inks = "", size = 64, tondo = false, puntini = false }) {
+  const n = Math.min(3, String(inks || "").length);
+  const ultimo = n ? LUNA_INK[String(inks).slice(-1)]?.colore : null;
+  const box = { width: size, height: size, position: "relative", display: "inline-block", flexShrink: 0 };
+  const img = { width: "100%", height: "100%", objectFit: tondo ? "cover" : "contain", display: "block", borderRadius: tondo ? "50%" : 0, position: "absolute", inset: 0 };
+  return (
+    <span style={{ display: "inline-flex", flexDirection: "column", alignItems: "center", gap: 3 }}>
+      <span style={box}>
+        {LUNA_METODO === "satura" ? (
+          <img className="luna-ok" src={url} alt="" style={{ ...img, filter: `grayscale(${1 - n / 3})` }} />
+        ) : (<>
+          <img className="luna-ok" src={url} alt="" style={{ ...img, filter: "grayscale(1) contrast(1.15)" }} />
+          {n > 0 && <img className="luna-ok" src={url} alt="" style={{ ...img, clipPath: `inset(${(100 - n * 33.34).toFixed(1)}% 0 0 0)`, transition: "clip-path 1.2s ease" }} />}
+          {n > 0 && n < 3 && <span style={{ position: "absolute", left: "8%", right: "8%", top: `calc(${(100 - n * 33.34).toFixed(1)}% - 2px)`, height: Math.max(3, size / 30), background: `radial-gradient(circle, ${ultimo} 45%, transparent 50%) 0 0/${Math.max(5, size / 14)}px ${Math.max(5, size / 14)}px`, opacity: .95 }} />}
+        </>)}
+      </span>
+      {puntini && (
+        <span style={{ display: "flex", gap: 3 }}>
+          <span title="K" style={{ width: 8, height: 8, borderRadius: 9, background: "#101010", border: "1px solid #fff" }} />
+          {["Y", "M", "C"].map(k => (
+            <span key={k} title={LUNA_INK[k].nome} style={{ width: 8, height: 8, borderRadius: 9, border: "1px solid rgba(127,127,127,.6)", background: String(inks).includes(k) ? LUNA_INK[k].colore : "transparent" }} />
+          ))}
+        </span>
+      )}
+    </span>
+  );
+}
+
+function lunaRestante(fine, adessoServer, delta) {
+  if (!fine) return null;
+  const ms = new Date(fine).getTime() - (Date.now() + (delta || 0));
+  return Math.max(0, ms);
+}
+function lunaMmSs(ms) {
+  if (ms == null) return "";
+  const s = Math.ceil(ms / 1000);
+  return String(Math.floor(s / 60)).padStart(2, "0") + ":" + String(s % 60).padStart(2, "0");
+}
+function useOrologio(attivo, ogni = 1000) {
+  const [, setT] = useState(0);
+  useEffect(() => { if (!attivo) return; const id = setInterval(() => setT(t => t + 1), ogni); return () => clearInterval(id); }, [attivo, ogni]);
+}
+
+// ═══ LATO RAGAZZO ══════════════════════════════════════════════════
+function LunaGiocatore({ profile, bloccato, onNome }) {
+  const [st, setSt] = useState(null);
+  const [delta, setDelta] = useState(0);
+  const [nome, setNome] = useState("");
+  const [sopr, setSopr] = useState("");
+  const [errNome, setErrNome] = useState("");
+  const carica = useCallback(async () => {
+    try {
+      const { data, error } = await sb.rpc("luna_mio_stato");
+      if (error) return;
+      setSt(data || null);
+      if (data?.adesso) setDelta(new Date(data.adesso).getTime() - Date.now());
+    } catch (_) {}
+  }, []);
+  useEffect(() => {
+    lunaAvvia(); carica();
+    const id = setInterval(() => { if (document.visibilityState !== "hidden") carica(); }, 8000);
+    const vis = () => { if (document.visibilityState === "visible") carica(); };
+    document.addEventListener("visibilitychange", vis);
+    return () => { clearInterval(id); document.removeEventListener("visibilitychange", vis); };
+  }, [carica]);
+  useEffect(() => { if (st?.scrivi_nome && !sopr) setSopr(profile?.display_name || ""); }, [st?.scrivi_nome]);
+  useOrologio(!!st?.timer_fine);
+  if (!st) return null;
+  const c = LUNA_COST[st.costellazione] || LUNA_COST.fenice;
+
+  if (st.arrestato) {
+    return (
+      <div style={{ position: "fixed", inset: 0, zIndex: 99999, background: "#000", color: "#fff", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", textAlign: "center", padding: 30 }}>
+        <div style={{ fontSize: 64, marginBottom: 10 }}>🚨</div>
+        <div style={{ fontFamily: "'Funnel Display'", fontWeight: 900, fontSize: 30, letterSpacing: ".04em", color: "#D41323" }}>ARRESTATO DAL GOSO</div>
+        <div style={{ fontSize: 18, marginTop: 14, opacity: .9 }}>«Sei diverso.»</div>
+        <div style={{ fontSize: 13, marginTop: 26, opacity: .55 }}>L'app è bloccata fino alla liberazione.</div>
+      </div>
+    );
+  }
+
+  async function salvaNome() {
+    setErrNome("");
+    const { data, error } = await sb.rpc("luna_scrivi_nome", { p_nome: nome.trim(), p_soprannome: sopr.trim() || null });
+    if (error) { setErrNome(lunaErr(error)); return; }
+    if (data?.error === "nome_corto") { setErrNome("Scrivi il tuo nome (almeno 2 lettere)."); return; }
+    if (data?.error === "soprannome_preso") { setErrNome("Questo soprannome è già di un altro giocatore."); return; }
+    if (data?.error) { setErrNome(data.error); return; }
+    onNome && onNome({ first_name: nome.trim(), display_name: sopr.trim() || profile?.display_name });
+    carica();
+  }
+
+  const ms = lunaRestante(st.timer_fine, null, delta);
+  return (
+    <>
+      {st.scrivi_nome && !bloccato && (
+        <div className="modal-bg" style={{ zIndex: 9000 }}>
+          <div className="modal" style={{ maxWidth: 360, textAlign: "center" }}>
+            <div style={{ display: "flex", justifyContent: "center", marginBottom: 8 }}><LunaAvatar url={profile?.avatar_url} inks={st.inchiostri} size={110} /></div>
+            <div className="modal-title">🌙 Benvenuto a bordo!</div>
+            <div style={{ fontSize: 13, color: "var(--text3)", marginBottom: 12 }}>Sei nella costellazione <b style={{ color: c.colore }}>{c.icona} {c.nome}</b>. Come ti chiami?</div>
+            <div className="form-group" style={{ textAlign: "left" }}><label className="form-label">Il tuo nome</label>
+              <input className="form-input" value={nome} maxLength={40} onChange={e => setNome(e.target.value)} placeholder="Nome" autoFocus /></div>
+            <div className="form-group" style={{ textAlign: "left" }}><label className="form-label">Soprannome nel gioco</label>
+              <input className="form-input" value={sopr} maxLength={30} onChange={e => setSopr(e.target.value)} />
+              <div style={{ fontSize: 11, color: "var(--text3)", marginTop: 4 }}>Puoi tenere il nome del tuo avatar.</div></div>
+            {errNome && <div style={{ color: "var(--rosso, #D41323)", fontSize: 12, marginBottom: 8 }}>{errNome}</div>}
+            <button className="btn btn-yellow" style={{ width: "100%" }} disabled={nome.trim().length < 2} onClick={salvaNome}>Salva</button>
+          </div>
+        </div>
+      )}
+      <div style={{ margin: "8px 12px 4px", borderRadius: 16, border: "3px solid #101010", background: "#101010", color: "#fff", padding: 12, display: "flex", gap: 12, alignItems: "center" }}>
+        <LunaAvatar url={profile?.avatar_url} inks={st.inchiostri} size={70} puntini />
+        <div style={{ flex: 1, minWidth: 0 }}>
+          <div style={{ fontSize: 10, fontWeight: 900, letterSpacing: ".08em", opacity: .7 }}>MISSIONE LUNA · {st.lab_nome}</div>
+          <div style={{ display: "inline-block", marginTop: 3, background: c.colore, color: c.testo, fontWeight: 900, fontSize: 12, borderRadius: 8, padding: "2px 8px" }}>{c.icona} {c.nome}{st.sottogruppo ? " · gruppo " + st.sottogruppo : ""}</div>
+          <div style={{ fontSize: 14, fontWeight: 800, marginTop: 5 }}>{st.goso_sconfitto ? "🏆 GOSO sconfitto!" : lunaFase(st.fase)}</div>
+          {st.timer_titolo && <div style={{ fontSize: 12, opacity: .85 }}>📍 {st.timer_titolo}</div>}
+          {st.stato !== "aperto" && <div style={{ fontSize: 11, opacity: .6 }}>La missione non è ancora partita.</div>}
+        </div>
+        {ms != null && <div style={{ fontFamily: "'Funnel Display'", fontWeight: 900, fontSize: 26, color: ms < 60000 ? "#FF6DEC" : "#FDEF26" }}>{lunaMmSs(ms)}</div>}
+      </div>
+    </>
+  );
+}
+
+// ═══ LATO GIARDINIERI: MISSIONE LUNA ════════════════════════════════
+function LunaView({ profile }) {
+  const [labs, setLabs] = useState(null);
+  const [errore, setErrore] = useState("");
+  const [labId, setLabId] = useState(null);
+  const [nuovo, setNuovo] = useState({ nome: "", data: localToday() });
+  const [liberi, setLiberi] = useState(null);
+  const caricaLabs = useCallback(async () => {
+    const [{ data, error }, av] = await Promise.all([sb.rpc("luna_elenco_lab"), sb.rpc("avatar_disponibili")]);
+    if (error) { setErrore(lunaErr(error)); setLabs([]); return; }
+    setLabs(data || []); setLiberi(av?.data || null);
+  }, []);
+  useEffect(() => { caricaLabs(); lunaAvvia(); }, [caricaLabs]);
+
+  async function crea() {
+    if (!nuovo.nome.trim()) return;
+    const { data, error } = await sb.rpc("luna_crea_lab", { p_nome: nuovo.nome.trim(), p_data: nuovo.data || null });
+    if (error || data?.error) { addToast("❌ " + (error ? lunaErr(error) : data.error), "error"); return; }
+    setNuovo({ nome: "", data: localToday() }); await caricaLabs(); setLabId(data.lab_id);
+  }
+
+  if (labId) return <LunaLab labId={labId} profile={profile} onIndietro={() => { setLabId(null); caricaLabs(); }} />;
+  return (
+    <div>
+      <div className="pd-tab-title" style={{ "--pg": "#101010" }}>🌙 Missione Luna</div>
+      {errore && <div className="empty" style={{ color: "var(--rosso, #D41323)" }}>⚠️ {errore}</div>}
+      {liberi && <div style={{ fontSize: 12, color: "var(--text3)", marginBottom: 10 }}>Avatar liberi · 🔥 Fenice {liberi.fenice ?? 0} · 🏹 Centauro {liberi.centauro ?? 0} · 🦄 Unicorno {liberi.unicorno ?? 0} · 🌱 Garden {liberi.garden ?? 0}</div>}
+      <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "flex-end", marginBottom: 16 }}>
+        <div style={{ flex: 2, minWidth: 180 }}><label className="form-label">Nuovo lab (scuola, classe)</label>
+          <input className="form-input" value={nuovo.nome} onChange={e => setNuovo(n => ({ ...n, nome: e.target.value }))} placeholder="es. Scuola X · 3A" /></div>
+        <div style={{ flex: 1, minWidth: 130 }}><label className="form-label">Data</label>
+          <input className="form-input" type="date" value={nuovo.data} onChange={e => setNuovo(n => ({ ...n, data: e.target.value }))} /></div>
+        <button className="btn btn-yellow" onClick={crea} disabled={!nuovo.nome.trim()}>+ Crea</button>
+      </div>
+      {labs === null ? <div className="loading">⏳</div> : labs.length === 0 ? <div className="empty">Nessun lab.</div> : labs.map(l => (
+        <div key={l.id} onClick={() => setLabId(l.id)} style={{ cursor: "pointer", border: "2px solid #101010", borderRadius: 12, padding: "10px 12px", marginBottom: 8, display: "flex", justifyContent: "space-between", alignItems: "center", background: "var(--surface2, rgba(127,127,127,.06))" }}>
+          <div><div style={{ fontWeight: 900 }}>{l.nome}</div>
+            <div style={{ fontSize: 12, color: "var(--text3)" }}>{l.data ? new Date(l.data).toLocaleDateString("it-IT") : "—"} · {l.card} card · {l.entrati} entrati</div></div>
+          <span className="chip" style={{ background: l.stato === "aperto" ? "#339966" : l.stato === "chiuso" ? "#777" : "#FDEF26", color: l.stato === "preparazione" ? "#101010" : "#fff" }}>{l.stato}</span>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function LunaLab({ labId, profile, onIndietro }) {
+  const [st, setSt] = useState(null);
+  const [vista, setVista] = useState("card");
+  const [delta, setDelta] = useState(0);
+  const [lavoro, setLavoro] = useState(false);
+  const carica = useCallback(async () => {
+    const { data, error } = await sb.rpc("luna_stato_lab", { p_lab: labId });
+    if (error || data?.error) { addToast("❌ " + (error ? lunaErr(error) : data.error), "error"); return; }
+    setSt(data);
+    if (data?.adesso) setDelta(new Date(data.adesso).getTime() - Date.now());
+  }, [labId]);
+  useEffect(() => {
+    carica();
+    const id = setInterval(() => { if (document.visibilityState !== "hidden") carica(); }, vista === "lim" ? 3000 : 6000);
+    return () => clearInterval(id);
+  }, [carica, vista]);
+  async function rpc(nome, args, conferma) {
+    if (conferma && !confirm(conferma)) return null;
+    setLavoro(true);
+    const { data, error } = await sb.rpc(nome, args);
+    setLavoro(false);
+    if (error || data?.error) { addToast("❌ " + (error ? lunaErr(error) : data.error), "error"); return null; }
+    await carica(); lunaAggiorna();
+    return data;
+  }
+  if (!st) return <div className="loading">⏳</div>;
+  const l = st.lab, eq = st.equipaggio || [];
+  if (vista === "lim") return <LunaLim st={st} delta={delta} onEsci={() => setVista("regia")} />;
+  const tab = (id, t) => <button key={id} className={"btn btn-sm " + (vista === id ? "btn-yellow" : "btn-ghost")} onClick={() => setVista(id)}>{t}</button>;
+  return (
+    <div>
+      <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 10, flexWrap: "wrap" }}>
+        <button className="btn btn-ghost btn-sm" onClick={onIndietro}>← Lab</button>
+        <div style={{ fontWeight: 900, fontSize: 18, flex: 1 }}>🌙 {l.nome}</div>
+        <span className="chip" style={{ background: l.stato === "aperto" ? "#339966" : l.stato === "chiuso" ? "#777" : "#FDEF26", color: l.stato === "preparazione" ? "#101010" : "#fff" }}>{l.stato}</span>
+      </div>
+      <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 14 }}>
+        {tab("card", "🃏 Card")}{tab("regia", "🎬 Regia")}{tab("stazione", "🎯 Stazione")}{tab("lim", "📺 LIM")}
+      </div>
+      {vista === "card" && <LunaCard st={st} rpc={rpc} lavoro={lavoro} />}
+      {vista === "regia" && <LunaRegia st={st} rpc={rpc} lavoro={lavoro} delta={delta} />}
+      {vista === "stazione" && <LunaStazione st={st} rpc={rpc} lavoro={lavoro} />}
+    </div>
+  );
+}
+
+function LunaCard({ st, rpc, lavoro }) {
+  const l = st.lab, eq = st.equipaggio || [];
+  const [quante, setQuante] = useState(25);
+  const per = (c) => eq.filter(e => e.costellazione === c);
+  function stampa(lista) {
+    const w = window.open("", "_blank");
+    if (!w) { alert("Il browser ha bloccato la finestra: consenti i popup."); return; }
+    const card = (e) => {
+      const c = LUNA_COST[e.costellazione];
+      const qr = qrImgFor({ id: e.player_id }, 300);
+      return `<div class="card"><div class="top" style="background:${c.colore};color:${c.testo}">${c.icona} ${c.nome.toUpperCase()}</div>
+        <img class="av" src="${window.location.origin}${e.avatar_url}"/>
+        <div class="nome">${(e.avatar_nome || e.display_name || "").replace(/</g, "&lt;")}</div>
+        <img class="qr" src="${qr}"/>
+        <div class="pin">PIN al primo accesso: <b>1234</b></div></div>`;
+    };
+    w.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>Card · ${l.nome}</title><style>
+      @page{size:A4;margin:8mm} body{font-family:Arial,sans-serif;margin:0}
+      .grid{display:grid;grid-template-columns:repeat(3,1fr);gap:6mm}
+      .card{border:2px solid #101010;border-radius:5mm;overflow:hidden;text-align:center;page-break-inside:avoid;height:88mm;display:flex;flex-direction:column;align-items:center}
+      .top{width:100%;font-weight:900;font-size:13px;padding:2mm 0;letter-spacing:.08em}
+      .av{width:34mm;height:34mm;object-fit:contain;filter:grayscale(1) contrast(1.15);margin-top:2mm}
+      .nome{font-weight:900;font-size:13px;margin:1mm 2mm}
+      .qr{width:28mm;height:28mm}
+      .pin{font-size:9px;margin-top:1mm}
+    </style></head><body><div class="grid">${lista.map(card).join("")}</div>
+    <script>window.onload=()=>setTimeout(()=>window.print(),800)<\/script></body></html>`);
+    w.document.close();
+  }
+  return (
+    <div>
+      <div style={{ display: "flex", gap: 8, alignItems: "flex-end", flexWrap: "wrap", marginBottom: 12 }}>
+        <div><label className="form-label">Quante card generare</label>
+          <input className="form-input" type="number" min={1} max={120} value={quante} onChange={e => setQuante(e.target.value)} style={{ width: 110 }} /></div>
+        <button className="btn btn-yellow" disabled={lavoro || l.stato === "chiuso"} onClick={async () => {
+          const r = await rpc("luna_genera_card", { p_lab: l.id, p_quante: Number(quante) }, `Creare ${quante} card (account con PIN 1234, avatar pescati a caso)?`);
+          if (r) addToast(`🃏 ${r.create} card create` + (r.avatar_finiti ? " · ⚠️ avatar finiti" : ""), "ok");
+        }}>🃏 Genera card</button>
+        <button className="btn btn-ghost" disabled={!eq.length} onClick={() => stampa(eq)}>🖨️ Stampa tutte ({eq.length})</button>
+      </div>
+      <div style={{ fontSize: 12, color: "var(--text3)", marginBottom: 10 }}>Ogni card ha avatar in bianco e nero, nome dell'avatar, costellazione e QR. Il ragazzo entra con il QR, PIN 1234, poi sceglie il suo PIN e scrive il suo nome.</div>
+      {["fenice", "centauro", "unicorno"].map(c => (
+        <div key={c} style={{ marginBottom: 14 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 6 }}>
+            <span style={{ background: LUNA_COST[c].colore, color: LUNA_COST[c].testo, fontWeight: 900, borderRadius: 8, padding: "2px 10px" }}>{LUNA_COST[c].icona} {LUNA_COST[c].nome} · {per(c).length}</span>
+            {per(c).length > 0 && <button className="btn btn-ghost btn-xs" onClick={() => stampa(per(c))}>🖨️ Stampa</button>}
+          </div>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill,minmax(92px,1fr))", gap: 6 }}>
+            {per(c).map(e => (
+              <div key={e.player_id} style={{ textAlign: "center", border: "1px solid rgba(127,127,127,.3)", borderRadius: 10, padding: 4, opacity: e.entrato ? 1 : .75 }}>
+                <LunaAvatar url={e.avatar_url} inks={e.inchiostri} size={56} />
+                <div style={{ fontSize: 10, fontWeight: 800, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{e.display_name}</div>
+                <div style={{ fontSize: 9, color: "var(--text3)" }}>{e.nome_scritto ? (e.first_name || "✓") : e.entrato ? "✍️ nome…" : "⏳ non entrato"}</div>
+                <select value={e.costellazione} onChange={ev => rpc("luna_modifica", { p_lab: l.id, p_player: e.player_id, p_costellazione: ev.target.value })} style={{ fontSize: 9, width: "100%", marginTop: 2 }}>
+                  {Object.keys(LUNA_COST).map(k => <option key={k} value={k}>{LUNA_COST[k].nome}</option>)}
+                </select>
+              </div>
+            ))}
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function LunaRegia({ st, rpc, lavoro, delta }) {
+  const l = st.lab, eq = st.equipaggio || [];
+  const [titolo, setTitolo] = useState(l.timer_titolo || "");
+  const [minuti, setMinuti] = useState(20);
+  const entrati = eq.filter(e => e.entrato).length;
+  const arrestati = eq.filter(e => e.arrestato);
+  const [quanti, setQuanti] = useState(Math.max(2, Math.floor(entrati / 5)));
+  useEffect(() => { setQuanti(Math.max(2, Math.floor(entrati / 5))); }, [entrati]);
+  useOrologio(!!l.timer_fine);
+  const ms = lunaRestante(l.timer_fine, null, delta);
+  const riga = { display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center", marginBottom: 12 };
+  return (
+    <div>
+      <div style={riga}>
+        {l.stato === "preparazione" && <button className="btn btn-yellow" disabled={lavoro} onClick={() => rpc("luna_regia", { p_lab: l.id, p_azione: "apri" }, "Aprire la missione? I ragazzi vedranno la missione sul telefono.")}>▶️ Apri la missione</button>}
+        {l.stato === "chiuso" && <button className="btn btn-ghost" disabled={lavoro} onClick={() => rpc("luna_regia", { p_lab: l.id, p_azione: "riapri" })}>↩️ Riapri</button>}
+        <span style={{ fontSize: 12, color: "var(--text3)" }}>{entrati}/{eq.length} entrati</span>
+      </div>
+      <div className="form-label">Fase</div>
+      <div style={riga}>
+        {LUNA_FASI.map(([id, t]) => <button key={id} className={"btn btn-sm " + (l.fase === id ? "btn-yellow" : "btn-ghost")} disabled={lavoro} onClick={() => rpc("luna_regia", { p_lab: l.id, p_azione: "fase", p_valore: id })}>{t}</button>)}
+      </div>
+      <div className="form-label">Timer e "dove andare"</div>
+      <div style={riga}>
+        <input className="form-input" value={titolo} onChange={e => setTitolo(e.target.value)} placeholder="es. Prova 1 · Fenice al Big Top" style={{ flex: 1, minWidth: 180 }} />
+        <button className="btn btn-ghost btn-sm" disabled={lavoro} onClick={() => rpc("luna_regia", { p_lab: l.id, p_azione: "titolo_timer", p_valore: titolo })}>Mostra</button>
+      </div>
+      <div style={riga}>
+        <input className="form-input" type="number" value={minuti} onChange={e => setMinuti(e.target.value)} style={{ width: 80 }} />
+        <button className="btn btn-yellow btn-sm" disabled={lavoro} onClick={() => rpc("luna_regia", { p_lab: l.id, p_azione: "timer", p_valore: String(minuti) })}>⏱️ Avvia {minuti}'</button>
+        <button className="btn btn-ghost btn-sm" disabled={lavoro} onClick={() => rpc("luna_regia", { p_lab: l.id, p_azione: "timer", p_valore: "0" })}>⏹ Ferma</button>
+        {ms != null && <b style={{ fontSize: 22 }}>{lunaMmSs(ms)}</b>}
+      </div>
+      <div style={riga}>
+        <button className="btn btn-ghost btn-sm" disabled={lavoro} onClick={() => rpc("luna_forma_sottogruppi", { p_lab: l.id }, "Rifare i sottogruppi a caso (3 per costellazione, 2 se meno di 6)?")}>🎲 Forma sottogruppi</button>
+      </div>
+      <div className="form-label">Bad Surprise</div>
+      <div style={riga}>
+        <input className="form-input" type="number" min={1} value={quanti} onChange={e => setQuanti(e.target.value)} style={{ width: 70 }} />
+        <button className="btn btn-sm" style={{ background: "#D41323", color: "#fff" }} disabled={lavoro} onClick={() => rpc("luna_arresta", { p_lab: l.id, p_quanti: Number(quanti) }, `Il GOSO arresta ${quanti} ragazzi (sorteggio misto). Vedranno lo schermo nero. Procedere?`)}>🚨 Arresta</button>
+        <button className="btn btn-sm btn-yellow" disabled={lavoro} onClick={() => rpc("luna_regia", { p_lab: l.id, p_azione: "goso_sconfitto", p_valore: l.goso_sconfitto ? "false" : "true" })}>{l.goso_sconfitto ? "↩️ Annulla vittoria" : "🧩 Puzzle completo: GOSO sconfitto"}</button>
+        <button className="btn btn-ghost btn-sm" disabled={lavoro || !arrestati.length} onClick={() => rpc("luna_libera", { p_lab: l.id }, "Liberare tutti?")}>🕊️ Libera tutti ({arrestati.length})</button>
+      </div>
+      {arrestati.length > 0 && (
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 12 }}>
+          {arrestati.map(e => (
+            <div key={e.player_id} style={{ textAlign: "center", fontSize: 10 }}>
+              <LunaAvatar url={e.avatar_url} inks={e.inchiostri} size={48} />
+              <div style={{ fontWeight: 800 }}>{e.display_name}</div>
+              <button className="btn btn-ghost btn-xs" onClick={() => rpc("luna_libera", { p_lab: l.id, p_player: e.player_id })}>Libera</button>
+            </div>
+          ))}
+        </div>
+      )}
+      <div style={{ ...riga, marginTop: 18 }}>
+        <button className="btn btn-sm" style={{ background: "#101010", color: "#fff" }} disabled={lavoro || l.stato === "chiuso"} onClick={() => rpc("luna_regia", { p_lab: l.id, p_azione: "chiudi" }, "Chiudere la missione? Tutti tornano liberi e gli avatar tornano a colori: da adesso sono giocatori normali.")}>🏁 Chiudi la missione</button>
+      </div>
+    </div>
+  );
+}
+
+function LunaStazione({ st, rpc, lavoro }) {
+  const l = st.lab, eq = st.equipaggio || [];
+  const [ink, setInk] = useState("C");
+  const [cost, setCost] = useState("fenice");
+  const [sotto, setSotto] = useState("");
+  const [token, setToken] = useState(1);
+  const sottogruppi = [...new Set(eq.filter(e => e.costellazione === cost && e.sottogruppo).map(e => e.sottogruppo))].sort();
+  const lista = eq.filter(e => e.costellazione === cost && (!sotto || String(e.sottogruppo) === String(sotto)));
+  return (
+    <div>
+      <div className="form-label">Prova</div>
+      <div style={{ display: "flex", gap: 6, marginBottom: 12, flexWrap: "wrap" }}>
+        {Object.entries(LUNA_INK).map(([k, v]) => (
+          <button key={k} className="btn btn-sm" onClick={() => setInk(k)} style={{ background: ink === k ? v.colore : "transparent", color: "#101010", border: "2px solid " + v.colore, fontWeight: 900 }}>{k} · {v.prova} ({v.nome})</button>
+        ))}
+      </div>
+      <div className="form-label">Chi</div>
+      <div style={{ display: "flex", gap: 6, marginBottom: 8, flexWrap: "wrap" }}>
+        {Object.entries(LUNA_COST).map(([k, v]) => (
+          <button key={k} className="btn btn-sm" onClick={() => { setCost(k); setSotto(""); }} style={{ background: cost === k ? v.colore : "transparent", color: cost === k ? v.testo : "inherit", border: "2px solid " + v.colore, fontWeight: 900 }}>{v.icona} {v.nome}</button>
+        ))}
+      </div>
+      {sottogruppi.length > 0 && (
+        <div style={{ display: "flex", gap: 6, marginBottom: 8 }}>
+          <button className={"btn btn-xs " + (!sotto ? "btn-yellow" : "btn-ghost")} onClick={() => setSotto("")}>Tutta la costellazione</button>
+          {sottogruppi.map(s => <button key={s} className={"btn btn-xs " + (String(sotto) === String(s) ? "btn-yellow" : "btn-ghost")} onClick={() => setSotto(s)}>Gruppo {s}</button>)}
+        </div>
+      )}
+      <div style={{ display: "flex", gap: 8, alignItems: "center", marginBottom: 12, flexWrap: "wrap" }}>
+        <label className="form-label" style={{ margin: 0 }}>Token</label>
+        <input className="form-input" type="number" value={token} onChange={e => setToken(e.target.value)} style={{ width: 70 }} />
+        <button className="btn btn-yellow" disabled={lavoro || !lista.length} onClick={async () => {
+          const r = await rpc("luna_inchiostro", { p_lab: l.id, p_inchiostro: ink, p_costellazione: cost, p_sottogruppo: sotto ? Number(sotto) : null, p_token: Number(token) || 0 });
+          if (r) addToast(`🎨 ${LUNA_INK[ink].nome} a ${r.ragazzi} ragazzi`, "ok");
+        }}>✅ Prova completata ({lista.length})</button>
+      </div>
+      <div style={{ fontSize: 11, color: "var(--text3)", marginBottom: 6 }}>Tocca un pallino per dare o togliere l'inchiostro a un singolo ragazzo.</div>
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill,minmax(100px,1fr))", gap: 6 }}>
+        {lista.map(e => (
+          <div key={e.player_id} style={{ textAlign: "center", border: "1px solid rgba(127,127,127,.3)", borderRadius: 10, padding: 4 }}>
+            <LunaAvatar url={e.avatar_url} inks={e.inchiostri} size={56} />
+            <div style={{ fontSize: 10, fontWeight: 800, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{e.display_name}</div>
+            <div style={{ display: "flex", gap: 4, justifyContent: "center", marginTop: 3 }}>
+              {["Y", "M", "C"].map(k => {
+                const ha = String(e.inchiostri).includes(k);
+                return <button key={k} title={LUNA_INK[k].nome} onClick={() => ha
+                  ? rpc("luna_togli_inchiostro", { p_lab: l.id, p_inchiostro: k, p_player: e.player_id }, `Togliere ${LUNA_INK[k].nome} a ${e.display_name}?`)
+                  : rpc("luna_inchiostro", { p_lab: l.id, p_inchiostro: k, p_player: e.player_id, p_token: 0 })}
+                  style={{ width: 20, height: 20, borderRadius: 20, border: "2px solid " + LUNA_INK[k].colore, background: ha ? LUNA_INK[k].colore : "transparent", cursor: "pointer", padding: 0, fontSize: 9, fontWeight: 900 }}>{k}</button>;
+              })}
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+// ── LIM: schermo grande ──
+function LunaLim({ st, delta, onEsci }) {
+  const l = st.lab, eq = st.equipaggio || [];
+  const ref = useRef(null);
+  useOrologio(true);
+  const ms = lunaRestante(l.timer_fine, null, delta);
+  const arrestati = eq.filter(e => e.arrestato);
+  const allarme = arrestati.length > 0 && !l.goso_sconfitto && ["arresto", "puzzle"].includes(l.fase);
+  const schermo = () => { try { const el = ref.current; if (document.fullscreenElement) document.exitFullscreen(); else (el.requestFullscreen || el.webkitRequestFullscreen).call(el); } catch (_) {} };
+  const n = eq.length;
+  const dim = n > 60 ? 54 : n > 36 ? 70 : 90;
+  return (
+    <div ref={ref} style={{ position: "fixed", inset: 0, zIndex: 9000, background: allarme ? "#1a0003" : "#050510", color: "#fff", overflow: "auto", padding: "2vh 2vw", fontFamily: "'Funnel Display', Arial, sans-serif" }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 16, marginBottom: "2vh" }}>
+        <div style={{ fontSize: "3.2vh", fontWeight: 900, letterSpacing: ".06em" }}>🌙 IO VENGO DALLA LUNA</div>
+        <div style={{ fontSize: "2.4vh", opacity: .8, flex: 1 }}>{l.goso_sconfitto ? "🏆 GOSO SCONFITTO!" : lunaFase(l.fase)}{l.timer_titolo ? " · " + l.timer_titolo : ""}</div>
+        {ms != null && <div style={{ fontSize: "7vh", fontWeight: 900, color: ms < 60000 ? "#FF6DEC" : "#FDEF26" }}>{lunaMmSs(ms)}</div>}
+        <button onClick={schermo} style={{ background: "transparent", color: "#fff", border: "1px solid #555", borderRadius: 8, padding: "6px 10px", cursor: "pointer" }}>⛶</button>
+        <button onClick={onEsci} style={{ background: "transparent", color: "#fff", border: "1px solid #555", borderRadius: 8, padding: "6px 10px", cursor: "pointer" }}>✕</button>
+      </div>
+      {allarme && l.fase === "arresto" && (
+        <div style={{ textAlign: "center", margin: "1vh 0 3vh", animation: "pulse 1s infinite" }}>
+          <div style={{ fontSize: "8vh", fontWeight: 900, color: "#D41323" }}>🚨 IL GOSO HA ARRESTATO</div>
+          <div style={{ fontSize: "3vh", opacity: .85 }}>«Sei diverso.»</div>
+          <div style={{ display: "flex", gap: "2vw", justifyContent: "center", flexWrap: "wrap", marginTop: "2vh" }}>
+            {arrestati.map(e => (
+              <div key={e.player_id} style={{ textAlign: "center", position: "relative" }}>
+                <LunaAvatar url={e.avatar_url} inks={e.inchiostri} size={130} />
+                <div style={{ position: "absolute", inset: 0, background: "repeating-linear-gradient(90deg, transparent 0 14px, rgba(0,0,0,.85) 14px 20px)" }} />
+                <div style={{ fontWeight: 900, fontSize: "2vh" }}>{e.display_name}</div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+      {l.fase === "processo" && (
+        <div style={{ maxWidth: 1100, margin: "0 auto 3vh", background: "rgba(255,255,255,.06)", borderRadius: 16, padding: "2.5vh 3vw" }}>
+          <div style={{ fontSize: "4vh", fontWeight: 900, marginBottom: "1vh" }}>⚖️ LUNA LEGAL FORUM</div>
+          <div style={{ fontSize: "2.6vh", lineHeight: 1.4 }}><b>Convenzione ONU sui diritti dell'infanzia, art. 8.</b> Ogni bambino e ragazzo ha diritto a <b>preservare la propria identità</b>: il nome, la nazionalità, le relazioni familiari. Se qualcuno lo priva di una parte della sua identità, lo Stato deve aiutarlo a ristabilirla in fretta.</div>
+          <div style={{ fontSize: "2.4vh", marginTop: "1.5vh", opacity: .85 }}>Il GOSO ha arrestato chi era «diverso». La differenza è un reato? Sentenza: <b>{l.goso_sconfitto ? "la differenza è un diritto. Tutti liberi!" : "…"}</b></div>
+        </div>
+      )}
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(3,1fr)", gap: "1.5vw" }}>
+        {Object.entries(LUNA_COST).map(([k, c]) => {
+          const membri = eq.filter(e => e.costellazione === k);
+          const tot = membri.reduce((s, e) => s + String(e.inchiostri || "").length, 0);
+          return (
+            <div key={k} style={{ border: "3px solid " + c.colore, borderRadius: 18, padding: "1.2vh 1vw" }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "1vh" }}>
+                <span style={{ background: c.colore, color: c.testo, fontWeight: 900, fontSize: "2.6vh", borderRadius: 10, padding: "0.3vh 1vw" }}>{c.icona} {c.nome.toUpperCase()}</span>
+                <span style={{ fontSize: "2vh", opacity: .8 }}>{membri.length} · 🎨 {tot}/{membri.length * 3}</span>
+              </div>
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 6, justifyContent: "center" }}>
+                {membri.map(e => (
+                  <div key={e.player_id} style={{ textAlign: "center", opacity: e.entrato ? (e.arrestato && !l.goso_sconfitto ? .35 : 1) : .3, width: dim + 6 }}>
+                    <LunaAvatar url={e.avatar_url} inks={e.inchiostri} size={dim} puntini />
+                    <div style={{ fontSize: Math.max(9, dim / 7.5), fontWeight: 800, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{e.display_name}</div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+// ═══ SONDAGGI ═══════════════════════════════════════════════════════
+function SondaggioBarre({ opzioni, conteggi, evidenzia = [] }) {
+  const tot = (conteggi || []).reduce((s, n) => s + n, 0) || 0;
+  const max = Math.max(1, ...(conteggi || [0]));
+  return (
+    <div>
+      {opzioni.map((o, i) => {
+        const n = (conteggi || [])[i] || 0;
+        const pct = tot ? Math.round(n * 100 / tot) : 0;
+        return (
+          <div key={i} style={{ marginBottom: 6 }}>
+            <div style={{ display: "flex", justifyContent: "space-between", fontSize: 13, fontWeight: evidenzia.includes(i) ? 900 : 600 }}>
+              <span>{evidenzia.includes(i) ? "✓ " : ""}{o}</span><span>{n} · {pct}%</span>
+            </div>
+            <div style={{ height: 10, borderRadius: 6, background: "rgba(127,127,127,.18)", overflow: "hidden" }}>
+              <div style={{ width: (n / max * 100) + "%", height: "100%", background: n === max && n > 0 ? "#FDEF26" : "#A3CFFE", transition: "width .6s" }} />
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+function SondaggiGiocatore({ profile }) {
+  const [lista, setLista] = useState(null);
+  const [scelte, setScelte] = useState({});
+  const [msg, setMsg] = useState("");
+  const carica = useCallback(async () => {
+    const { data, error } = await sb.rpc("sondaggi_miei");
+    if (error) { setLista([]); return; }
+    setLista(data || []);
+  }, []);
+  useEffect(() => { carica(); }, [carica]);
+  async function vota(s) {
+    const sel = scelte[s.id] || [];
+    if (!sel.length) return;
+    const { data, error } = await sb.rpc("sondaggio_vota", { p_id: s.id, p_scelte: sel });
+    if (error) { setMsg("❌ " + lunaErr(error)); return; }
+    if (data?.error) { setMsg(data.error === "gia_votato" ? "Hai già votato." : data.error === "chiuso" ? "Il sondaggio è chiuso." : "❌ " + data.error); carica(); return; }
+    setMsg(data?.xp ? `🗳️ Voto registrato! +${data.xp} XP` : "🗳️ Voto registrato!");
+    try { playPixel("xp"); } catch (_) {}
+    setTimeout(() => setMsg(""), 3000);
+    carica();
+  }
+  const scegli = (s, i) => setScelte(prev => {
+    const cur = prev[s.id] || [];
+    if (!s.multipla) return { ...prev, [s.id]: [i] };
+    return { ...prev, [s.id]: cur.includes(i) ? cur.filter(x => x !== i) : [...cur, i] };
+  });
+  return (
+    <div>
+      <div className="pd-tab-title" style={{ "--pg": "#FDEF26" }}>🗳️ Sondaggi</div>
+      {msg && <div style={{ background: "#101010", color: "#FDEF26", fontWeight: 800, borderRadius: 10, padding: "8px 12px", marginBottom: 10, textAlign: "center" }}>{msg}</div>}
+      {lista === null ? <div className="loading">⏳</div> : lista.length === 0 ? <div className="empty">Nessun sondaggio per ora.</div> : lista.map(s => {
+        const votato = Array.isArray(s.mie_scelte);
+        return (
+          <div key={s.id} style={{ border: "3px solid #101010", borderRadius: 16, padding: 14, marginBottom: 12, background: "var(--surface, #fff)", color: "var(--text, #101010)" }}>
+            <div style={{ fontSize: 11, fontWeight: 800, color: "var(--text3)", marginBottom: 4 }}>
+              {s.aperto ? "⏳ Chiude il " + new Date(s.scadenza).toLocaleString("it-IT", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }) : "🔒 Chiuso"}
+              {s.xp_voto > 0 && s.aperto && !votato ? ` · +${s.xp_voto} XP per chi vota` : ""}{s.multipla ? " · più risposte" : ""}
+            </div>
+            <div style={{ fontWeight: 900, fontSize: 17, marginBottom: 10 }}>{s.domanda}</div>
+            {!s.aperto && s.conteggi ? (
+              <><SondaggioBarre opzioni={s.opzioni} conteggi={s.conteggi} evidenzia={s.mie_scelte || []} />
+                <div style={{ fontSize: 11, color: "var(--text3)", marginTop: 4 }}>{s.votanti} voti</div></>
+            ) : votato ? (
+              <div style={{ fontSize: 13 }}>✅ Hai votato: <b>{(s.mie_scelte || []).map(i => s.opzioni[i]).join(", ")}</b>. I risultati arrivano alla chiusura.</div>
+            ) : (
+              <>
+                {s.opzioni.map((o, i) => {
+                  const on = (scelte[s.id] || []).includes(i);
+                  return <button key={i} onClick={() => scegli(s, i)} style={{ display: "block", width: "100%", textAlign: "left", marginBottom: 6, padding: "10px 12px", borderRadius: 12, border: "2px solid #101010", background: on ? "#FDEF26" : "transparent", color: "inherit", fontWeight: 800, cursor: "pointer" }}>{on ? "● " : "○ "}{o}</button>;
+                })}
+                <button className="btn btn-yellow" style={{ width: "100%", marginTop: 4 }} disabled={!(scelte[s.id] || []).length} onClick={() => vota(s)}>Vota</button>
+              </>
+            )}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+function SondaggiView({ profile }) {
+  const [lista, setLista] = useState(null);
+  const [errore, setErrore] = useState("");
+  const [squadre, setSquadre] = useState([]);
+  const domani = new Date(Date.now() + 3 * 864e5);
+  const [f, setF] = useState({ domanda: "", n: 3, opzioni: ["", "", "", "", "", "", "", ""], multipla: false, scadenza: localToday().slice(0, 10), ora: "20:00", squad: "", xp: 0 });
+  const [aperto, setAperto] = useState(false);
+  useEffect(() => { setF(x => ({ ...x, scadenza: new Date(domani.getTime() - domani.getTimezoneOffset() * 60000).toISOString().slice(0, 10) })); }, []);
+  const carica = useCallback(async () => {
+    const { data, error } = await sb.rpc("sondaggi_risultati");
+    if (error) { setErrore(lunaErr(error)); setLista([]); return; }
+    setLista(data || []);
+  }, []);
+  useEffect(() => {
+    carica(); sb.from("squads").select("id,name").then(({ data }) => setSquadre(data || []));
+    const id = setInterval(() => { if (document.visibilityState !== "hidden") carica(); }, 15000);
+    return () => clearInterval(id);
+  }, [carica]);
+  async function crea() {
+    const opz = f.opzioni.slice(0, f.n).map(x => x.trim()).filter(Boolean);
+    if (!f.domanda.trim() || opz.length < 2) { addToast("Scrivi la domanda e almeno 2 risposte", "error"); return; }
+    const scad = new Date(f.scadenza + "T" + (f.ora || "20:00") + ":00");
+    if (!(scad > new Date())) { addToast("La scadenza deve essere nel futuro", "error"); return; }
+    const { data, error } = await sb.rpc("sondaggio_crea", { p_domanda: f.domanda.trim(), p_opzioni: opz, p_scadenza: scad.toISOString(), p_multipla: f.multipla, p_squad_id: f.squad || null, p_xp_voto: Number(f.xp) || 0 });
+    if (error || data?.error) { addToast("❌ " + (error ? lunaErr(error) : data.error), "error"); return; }
+    try {
+      let q = sb.from("profiles").select("id").eq("role", "player");
+      if (f.squad) q = q.eq("squad_id", f.squad);
+      const { data: ps } = await q;
+      sendPushToAll((ps || []).map(p => p.id), "🗳️ Nuovo sondaggio", f.domanda.trim().slice(0, 80)).catch(() => {});
+    } catch (_) {}
+    logGardener(profile, "sondaggio", "Sondaggio: " + f.domanda.trim().slice(0, 80), {});
+    addToast("🗳️ Sondaggio pubblicato", "ok");
+    setAperto(false); setF(x => ({ ...x, domanda: "", opzioni: ["", "", "", "", "", "", "", ""] })); carica();
+  }
+  return (
+    <div>
+      <div className="pd-tab-title" style={{ "--pg": "#FDEF26" }}>🗳️ Sondaggi</div>
+      {errore && <div className="empty" style={{ color: "var(--rosso, #D41323)" }}>⚠️ {errore}</div>}
+      {!aperto ? <button className="btn btn-yellow" style={{ marginBottom: 14 }} onClick={() => setAperto(true)}>+ Nuovo sondaggio</button> : (
+        <div style={{ border: "3px solid #101010", borderRadius: 16, padding: 14, marginBottom: 16 }}>
+          <div className="form-group"><label className="form-label">Domanda</label>
+            <input className="form-input" value={f.domanda} maxLength={200} onChange={e => setF(x => ({ ...x, domanda: e.target.value }))} placeholder="Cosa vuoi chiedere?" /></div>
+          <div className="form-group"><label className="form-label">Quante risposte</label>
+            <div style={{ display: "flex", gap: 4 }}>{[2, 3, 4, 5, 6, 7, 8].map(n => <button key={n} className={"btn btn-xs " + (f.n === n ? "btn-yellow" : "btn-ghost")} onClick={() => setF(x => ({ ...x, n }))}>{n}</button>)}</div></div>
+          {Array.from({ length: f.n }).map((_, i) => (
+            <input key={i} className="form-input" style={{ marginBottom: 6 }} value={f.opzioni[i]} maxLength={100} placeholder={"Risposta " + (i + 1)}
+              onChange={e => setF(x => { const o = [...x.opzioni]; o[i] = e.target.value; return { ...x, opzioni: o }; })} />
+          ))}
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+            <div className="form-group"><label className="form-label">Scade il</label><input className="form-input" type="date" value={f.scadenza} onChange={e => setF(x => ({ ...x, scadenza: e.target.value }))} /></div>
+            <div className="form-group"><label className="form-label">Alle</label><input className="form-input" type="time" value={f.ora} onChange={e => setF(x => ({ ...x, ora: e.target.value }))} /></div>
+            <div className="form-group"><label className="form-label">Per</label>
+              <select value={f.squad} onChange={e => setF(x => ({ ...x, squad: e.target.value }))}><option value="">Tutti</option>{squadre.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}</select></div>
+            <div className="form-group"><label className="form-label">XP a chi vota</label><input className="form-input" type="number" min={0} value={f.xp} onChange={e => setF(x => ({ ...x, xp: e.target.value }))} /></div>
+          </div>
+          <label style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 13, marginBottom: 10 }}><input type="checkbox" checked={f.multipla} onChange={e => setF(x => ({ ...x, multipla: e.target.checked }))} /> Si possono scegliere più risposte</label>
+          <div style={{ display: "flex", gap: 8 }}><button className="btn btn-yellow" style={{ flex: 1 }} onClick={crea}>Pubblica</button><button className="btn btn-ghost" onClick={() => setAperto(false)}>Annulla</button></div>
+        </div>
+      )}
+      {lista === null ? <div className="loading">⏳</div> : lista.length === 0 ? <div className="empty">Nessun sondaggio.</div> : lista.map(s => (
+        <div key={s.id} style={{ border: "2px solid #101010", borderRadius: 14, padding: 12, marginBottom: 10 }}>
+          <div style={{ display: "flex", justifyContent: "space-between", gap: 8, alignItems: "flex-start" }}>
+            <div style={{ fontWeight: 900, fontSize: 16 }}>{s.domanda}</div>
+            <span className="chip" style={{ background: s.aperto ? "#339966" : "#777", color: "#fff", whiteSpace: "nowrap" }}>{s.aperto ? "aperto · live" : "chiuso"}</span>
+          </div>
+          <div style={{ fontSize: 11, color: "var(--text3)", margin: "4px 0 8px" }}>
+            {s.aperto ? "Chiude il " : "Chiuso il "}{new Date(s.chiuso_il || s.scadenza).toLocaleString("it-IT", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })}
+            {" · "}{s.votanti}/{s.aventi_diritto} hanno votato{s.squad_id ? " · " + (squadre.find(q => q.id === s.squad_id)?.name || "squadra") : ""}{s.xp_voto ? " · +" + s.xp_voto + " XP" : ""}
+          </div>
+          <SondaggioBarre opzioni={s.opzioni} conteggi={s.conteggi} />
+          {s.chi_ha_votato?.length > 0 && <details style={{ marginTop: 6 }}><summary style={{ fontSize: 12, cursor: "pointer" }}>Chi ha votato ({s.chi_ha_votato.length})</summary><div style={{ fontSize: 12, color: "var(--text3)", marginTop: 4 }}>{s.chi_ha_votato.join(", ")}</div></details>}
+          <div style={{ display: "flex", gap: 6, marginTop: 8 }}>
+            {s.aperto && <button className="btn btn-ghost btn-xs" onClick={async () => { if (!confirm("Chiudere adesso il sondaggio?")) return; await sb.rpc("sondaggio_chiudi", { p_id: s.id }); carica(); }}>🔒 Chiudi ora</button>}
+            <button className="btn btn-ghost btn-xs" onClick={async () => { if (!confirm("Eliminare il sondaggio e i suoi voti?")) return; await sb.rpc("sondaggio_chiudi", { p_id: s.id, p_elimina: true }); carica(); }}>🗑️ Elimina</button>
+            <button className="btn btn-ghost btn-xs" onClick={() => downloadCSV([["Risposta", "Voti"], ...s.opzioni.map((o, i) => [o, (s.conteggi || [])[i] || 0]), ["Votanti", s.votanti], ["Aventi diritto", s.aventi_diritto]], "sondaggio_" + localToday() + ".csv")}>⬇️ CSV</button>
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+// ═══ REPORT SETTIMANALE ═════════════════════════════════════════════
+// Account "mai usati" (fermi a 1 XP o meno, comprese le card del lab
+// mai aperte) non contano tra inattivi, medie e percentuali.
+function settimanaDi(dataStr) {
+  const d = new Date(dataStr + "T12:00:00");
+  const g = (d.getDay() + 6) % 7; // 0 = lunedì
+  const lun = new Date(d.getTime() - g * 864e5);
+  const dom = new Date(lun.getTime() + 6 * 864e5);
+  const iso = (x) => new Date(x.getTime() - x.getTimezoneOffset() * 60000).toISOString().slice(0, 10);
+  return { da: iso(lun), a: iso(dom) };
+}
+async function leggiTutto(q) {
+  const out = []; let da = 0;
+  for (;;) {
+    const { data, error } = await q().range(da, da + 999);
+    if (error) throw error;
+    out.push(...(data || []));
+    if (!data || data.length < 1000) break;
+    da += 1000;
+    if (da > 50000) break;
+  }
+  return out;
+}
+async function calcolaReport(da, a) {
+  const ini = da + "T00:00:00", fine = a + "T23:59:59";
+  const prev = settimanaDi(new Date(new Date(da + "T12:00:00").getTime() - 7 * 864e5).toISOString().slice(0, 10));
+  const safe = async (fn, def) => { try { return await fn(); } catch (_) { return def; } };
+  const giocatori = await leggiTutto(() => sb.from("profiles").select("id,display_name,first_name,xp,coin,created_at,squad_id,squads(name)").eq("role", "player").neq("display_name", "AppConfig").order("display_name"));
+  const usati = giocatori.filter(p => (p.xp || 0) > 1);
+  const usatiIds = new Set(usati.map(p => p.id));
+  const nome = Object.fromEntries(giocatori.map(p => [p.id, p.display_name]));
+  const pres = await safe(() => leggiTutto(() => sb.from("attendances").select("player_id,date,check_type,status,xp_awarded,coin_awarded").gte("date", da).lte("date", a)), []);
+  const presPrev = await safe(() => leggiTutto(() => sb.from("attendances").select("player_id,date").gte("date", prev.da).lte("date", prev.a)), []);
+  const ultimi14 = new Date(new Date(a + "T12:00:00").getTime() - 13 * 864e5).toISOString().slice(0, 10);
+  const pres14 = await safe(() => leggiTutto(() => sb.from("attendances").select("player_id").gte("date", ultimi14).lte("date", a)), []);
+  const xph = await safe(() => leggiTutto(() => sb.from("xp_history").select("player_id,xp_gained,reason,created_at").gte("created_at", ini).lte("created_at", fine)), []);
+  const badgeW = await safe(() => leggiTutto(() => sb.from("player_badges").select("player_id,xp_awarded,coin_awarded,assigned_at,badges(name)").gte("assigned_at", ini).lte("assigned_at", fine)), []);
+  const msgW = await safe(async () => { const { count } = await sb.from("messages").select("id", { count: "exact", head: true }).gte("created_at", ini).lte("created_at", fine); return count || 0; }, 0);
+  const bk = await safe(() => leggiTutto(() => sb.from("bookings").select("player_id,status,created_at").gte("created_at", ini).lte("created_at", fine)), []);
+  const bt = await safe(() => leggiTutto(() => sb.from("bigtop_bookings").select("player_id,status,bigtop_slots!inner(date)").gte("bigtop_slots.date", da).lte("bigtop_slots.date", a)), []);
+  const sond = await safe(async () => { const { data } = await sb.rpc("sondaggi_risultati"); return (data || []).filter(s => { const c = s.chiuso_il || s.scadenza; return !s.aperto && c >= ini && c <= fine; }); }, []);
+
+  const presU = pres.filter(r => usatiIds.has(r.player_id));
+  const giorni = [...new Set(pres.map(r => r.date))].sort();
+  const perGiorno = giorni.map(g => ({ giorno: g, presenti: new Set(pres.filter(r => r.date === g).map(r => r.player_id)).size }));
+  const presentiSett = new Set(pres.map(r => r.player_id));
+  // Una presenza = un ragazzo in un giorno (check-in del giorno e Lab nello stesso giorno contano una volta)
+  const coppie = [...new Set(pres.map(r => r.player_id + "|" + r.date))].map(k => k.split("|"));
+  const contaPres = {}; coppie.forEach(([pid]) => { contaPres[pid] = (contaPres[pid] || 0) + 1; });
+  const top = Object.entries(contaPres).sort((x, y) => y[1] - x[1] || (nome[x[0]] || "").localeCompare(nome[y[0]] || "")).slice(0, 10).map(([id, n]) => ({ nome: nome[id] || "?", presenze: n }));
+  const visti14 = new Set(pres14.map(r => r.player_id));
+  const nonVisti = usati.filter(p => !visti14.has(p.id));
+  const nuovi = giocatori.filter(p => p.created_at && p.created_at >= ini && p.created_at <= fine);
+  const motivi = {}; xph.forEach(r => { const k = r.reason || "altro"; motivi[k] = (motivi[k] || 0) + (r.xp_gained || 0); });
+  const xpTot = xph.reduce((s, r) => s + (r.xp_gained || 0), 0);
+  const coinPres = pres.reduce((s, r) => s + (r.coin_awarded || 0), 0);
+  const coinBadge = badgeW.reduce((s, r) => s + (r.coin_awarded || 0), 0);
+  const badgeNomi = {}; badgeW.forEach(r => { const k = r.badges?.name || "badge"; badgeNomi[k] = (badgeNomi[k] || 0) + 1; });
+  const presPrevN = new Set(presPrev.map(r => r.player_id + "|" + r.date)).size, presPrevGiorni = new Set(presPrev.map(r => r.date)).size;
+  const media = giorni.length ? perGiorno.reduce((s, g) => s + g.presenti, 0) / giorni.length : 0;
+  const mediaPrev = presPrevGiorni ? presPrevN / presPrevGiorni : 0;
+  return {
+    da, a, generato: new Date().toLocaleString("it-IT"),
+    totGiocatori: giocatori.length, maiUsati: giocatori.length - usati.length, attivi: usati.length,
+    nuovi: nuovi.map(p => ({ nome: p.display_name, nome_vero: p.first_name || "", squadra: p.squads?.name || "", quando: new Date(p.created_at).toLocaleDateString("it-IT") })),
+    presenze: coppie.length, presenzeAttivi: new Set(presU.map(r => r.player_id + "|" + r.date)).size, giorniApertura: giorni.length, perGiorno,
+    mediaGiorno: Math.round(media * 10) / 10, presentiDiversi: presentiSett.size,
+    pctPresenti: usati.length ? Math.round(presentiSett.size * 1000 / usati.length) / 10 : 0,
+    top, nonVisti: nonVisti.map(p => ({ nome: p.display_name, xp: p.xp })),
+    xpTot, motivi, coinPresenze: coinPres, coinBadge,
+    badge: badgeW.length, badgeNomi, messaggi: msgW,
+    lab: { iscrizioni: bk.length, confermate: bk.filter(b => b.status === "confirmed").length },
+    bigtop: { prenotazioni: bt.length, presenti: bt.filter(b => ["attended", "presente", "present", "checked_in"].includes(b.status)).length },
+    sondaggi: sond.map(s => ({ domanda: s.domanda, votanti: s.votanti, aventi: s.aventi_diritto, risultati: s.opzioni.map((o, i) => o + ": " + ((s.conteggi || [])[i] || 0)).join(" · ") })),
+    prima: { presenze: presPrevN, giorni: presPrevGiorni, media: Math.round(mediaPrev * 10) / 10 },
+  };
+}
+
+// File Excel (.xlsx) senza librerie: zip "stored" con fogli semplici
+function xlsxBlob(fogli) {
+  const enc = new TextEncoder();
+  const esc = (s) => String(s == null ? "" : s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, "");
+  const col = (i) => { let s = ""; i++; while (i > 0) { const m = (i - 1) % 26; s = String.fromCharCode(65 + m) + s; i = Math.floor((i - 1) / 26); } return s; };
+  const foglio = (righe) => `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>` +
+    righe.map((r, ri) => `<row r="${ri + 1}">` + r.map((c, ci) => {
+      const ref = col(ci) + (ri + 1);
+      return typeof c === "number" && isFinite(c) ? `<c r="${ref}"><v>${c}</v></c>` : `<c r="${ref}" t="inlineStr"${ri === 0 ? ' s="1"' : ""}><is><t xml:space="preserve">${esc(c)}</t></is></c>`;
+    }).join("") + `</row>`).join("") + `</sheetData></worksheet>`;
+  const nomi = fogli.map((f, i) => esc(String(f.nome).slice(0, 31) || "Foglio" + (i + 1)));
+  const files = [
+    ["[Content_Types].xml", `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>` + fogli.map((_, i) => `<Override PartName="/xl/worksheets/sheet${i + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`).join("") + `</Types>`],
+    ["_rels/.rels", `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>`],
+    ["xl/workbook.xml", `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>` + nomi.map((n, i) => `<sheet name="${n}" sheetId="${i + 1}" r:id="rId${i + 1}"/>`).join("") + `</sheets></workbook>`],
+    ["xl/_rels/workbook.xml.rels", `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">` + fogli.map((_, i) => `<Relationship Id="rId${i + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet${i + 1}.xml"/>`).join("") + `<Relationship Id="rId${fogli.length + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>`],
+    ["xl/styles.xml", `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts count="2"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><name val="Calibri"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="2"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/></cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>`],
+    ...fogli.map((f, i) => [`xl/worksheets/sheet${i + 1}.xml`, foglio(f.righe)]),
+  ];
+  const crcT = new Uint32Array(256).map((_, n) => { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; return c >>> 0; });
+  const crc = (b) => { let c = 0xFFFFFFFF; for (let i = 0; i < b.length; i++) c = crcT[(c ^ b[i]) & 0xFF] ^ (c >>> 8); return (c ^ 0xFFFFFFFF) >>> 0; };
+  const parti = [], centrale = []; let off = 0;
+  const u16 = (v) => [v & 255, (v >>> 8) & 255], u32 = (v) => [v & 255, (v >>> 8) & 255, (v >>> 16) & 255, (v >>> 24) & 255];
+  for (const [nome, testo] of files) {
+    const n = enc.encode(nome), d = enc.encode(testo), c = crc(d);
+    const loc = new Uint8Array([...u32(0x04034b50), ...u16(20), ...u16(0x0800), ...u16(0), ...u16(0), ...u16(0x21), ...u32(c), ...u32(d.length), ...u32(d.length), ...u16(n.length), ...u16(0)]);
+    parti.push(loc, n, d);
+    centrale.push(new Uint8Array([...u32(0x02014b50), ...u16(20), ...u16(20), ...u16(0x0800), ...u16(0), ...u16(0), ...u16(0x21), ...u32(c), ...u32(d.length), ...u32(d.length), ...u16(n.length), ...u16(0), ...u16(0), ...u16(0), ...u16(0), ...u32(0), ...u32(off)]), n);
+    off += loc.length + n.length + d.length;
+  }
+  const dimC = centrale.reduce((s, x) => s + x.length, 0);
+  const fineZ = new Uint8Array([...u32(0x06054b50), ...u16(0), ...u16(0), ...u16(files.length), ...u16(files.length), ...u32(dimC), ...u32(off), ...u16(0)]);
+  return new Blob([...parti, ...centrale, fineZ], { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
+}
+
+function ReportView() {
+  const [giorno, setGiorno] = useState(() => { const d = new Date(Date.now() - 7 * 864e5); return new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 10); });
+  const [r, setR] = useState(null);
+  const [lavoro, setLavoro] = useState(false);
+  const [err, setErr] = useState("");
+  const sett = settimanaDi(giorno);
+  const fmt = (s) => new Date(s + "T12:00:00").toLocaleDateString("it-IT", { day: "numeric", month: "long" });
+  async function genera() {
+    setLavoro(true); setErr("");
+    try { setR(await calcolaReport(sett.da, sett.a)); } catch (e) { setErr(e.message || String(e)); }
+    setLavoro(false);
+  }
+  useEffect(() => { setR(null); }, [giorno]);
+  const freccia = (ora, prima) => prima ? (ora > prima ? " ▲" : ora < prima ? " ▼" : " =") : "";
+  function excel() {
+    const f = [
+      { nome: "Riepilogo", righe: [["Voce", "Valore"],
+        ["Settimana", fmt(r.da) + " - " + fmt(r.a)], ["Giocatori attivi (oltre 1 XP)", r.attivi], ["Account mai usati (esclusi dai conteggi)", r.maiUsati],
+        ["Nuovi iscritti", r.nuovi.length], ["Giorni di apertura", r.giorniApertura], ["Presenze totali", r.presenze],
+        ["Media presenti al giorno", r.mediaGiorno], ["Ragazzi diversi presenti", r.presentiDiversi], ["% degli attivi presenti", r.pctPresenti],
+        ["Non visti da 14 giorni", r.nonVisti.length], ["XP assegnati", r.xpTot], ["Coin da presenze", r.coinPresenze], ["Coin da badge", r.coinBadge],
+        ["Badge assegnati", r.badge], ["Messaggi inviati", r.messaggi], ["Iscrizioni Lab", r.lab.iscrizioni], ["Prenotazioni Big Top", r.bigtop.prenotazioni],
+        ["Settimana prima · presenze", r.prima.presenze], ["Settimana prima · media al giorno", r.prima.media]] },
+      { nome: "Presenze per giorno", righe: [["Giorno", "Presenti"], ...r.perGiorno.map(g => [new Date(g.giorno + "T12:00:00").toLocaleDateString("it-IT"), g.presenti])] },
+      { nome: "Top 10", righe: [["Giocatore", "Presenze"], ...r.top.map(t => [t.nome, t.presenze])] },
+      { nome: "Nuovi iscritti", righe: [["Nickname", "Nome", "Squadra", "Iscritto il"], ...r.nuovi.map(n => [n.nome, n.nome_vero, n.squadra, n.quando])] },
+      { nome: "Non visti 14 giorni", righe: [["Giocatore", "XP"], ...r.nonVisti.map(n => [n.nome, n.xp])] },
+      { nome: "XP per motivo", righe: [["Motivo", "XP"], ...Object.entries(r.motivi).sort((a, b) => b[1] - a[1])] },
+      { nome: "Badge", righe: [["Badge", "Assegnati"], ...Object.entries(r.badgeNomi)] },
+      { nome: "Sondaggi", righe: [["Domanda", "Votanti", "Aventi diritto", "Risultati"], ...r.sondaggi.map(s => [s.domanda, s.votanti, s.aventi, s.risultati])] },
+    ];
+    const url = URL.createObjectURL(xlsxBlob(f));
+    const a = document.createElement("a"); a.href = url; a.download = `report_PUG_${r.da}_${r.a}.xlsx`; a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 2000);
+  }
+  function pdf() {
+    const w = window.open("", "_blank");
+    if (!w) { alert("Il browser ha bloccato la finestra: consenti i popup."); return; }
+    const e = (s) => String(s == null ? "" : s).replace(/&/g, "&amp;").replace(/</g, "&lt;");
+    const tab = (h, rows) => `<table><tr>${h.map(x => `<th>${e(x)}</th>`).join("")}</tr>${rows.map(rr => `<tr>${rr.map(x => `<td>${e(x)}</td>`).join("")}</tr>`).join("")}</table>`;
+    const box = (t, v, s) => `<div class="box"><div class="v">${e(v)}</div><div class="t">${e(t)}</div>${s ? `<div class="s">${e(s)}</div>` : ""}</div>`;
+    w.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>Report PUG ${r.da}</title><style>
+      @page{size:A4;margin:14mm} body{font-family:Arial,sans-serif;color:#101010;font-size:12px}
+      h1{font-size:22px;margin:0} h2{font-size:15px;margin:18px 0 6px;border-bottom:3px solid #101010;padding-bottom:3px}
+      .sub{color:#555;margin-bottom:10px} .grid{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}
+      .box{border:2px solid #101010;border-radius:10px;padding:8px} .v{font-size:22px;font-weight:900} .t{font-size:11px;font-weight:700} .s{font-size:10px;color:#666}
+      table{border-collapse:collapse;width:100%;margin-top:4px} th,td{border-bottom:1px solid #ddd;text-align:left;padding:4px 6px} th{background:#FDEF26}
+      .nota{font-size:10px;color:#666;margin-top:16px}
+    </style></head><body>
+      <h1>IL GRANDE GIOCO · Report settimanale</h1>
+      <div class="sub">Settimana ${e(fmt(r.da))} – ${e(fmt(r.a))} · generato il ${e(r.generato)}</div>
+      <div class="grid">
+        ${box("Presenze totali", r.presenze, "settimana prima: " + r.prima.presenze)}
+        ${box("Media presenti al giorno", r.mediaGiorno, "settimana prima: " + r.prima.media)}
+        ${box("Giorni di apertura", r.giorniApertura)}
+        ${box("Ragazzi diversi presenti", r.presentiDiversi, r.pctPresenti + "% dei giocatori attivi")}
+        ${box("Nuovi iscritti", r.nuovi.length)}
+        ${box("Giocatori attivi", r.attivi, "esclusi " + r.maiUsati + " account mai usati")}
+        ${box("Non visti da 14 giorni", r.nonVisti.length)}
+        ${box("XP assegnati", r.xpTot)}
+        ${box("Coin (presenze + badge)", r.coinPresenze + r.coinBadge)}
+        ${box("Badge assegnati", r.badge)}
+        ${box("Messaggi inviati", r.messaggi)}
+        ${box("Lab · iscrizioni", r.lab.iscrizioni, "Big Top: " + r.bigtop.prenotazioni + " prenotazioni")}
+      </div>
+      <h2>I più presenti</h2>${r.top.length ? tab(["#", "Giocatore", "Presenze"], r.top.map((t, i) => [i + 1, t.nome, t.presenze])) : "<p>Nessuna presenza.</p>"}
+      <h2>Presenze per giorno</h2>${r.perGiorno.length ? tab(["Giorno", "Presenti"], r.perGiorno.map(g => [new Date(g.giorno + "T12:00:00").toLocaleDateString("it-IT", { weekday: "long", day: "numeric", month: "short" }), g.presenti])) : "<p>—</p>"}
+      <h2>Nuovi iscritti</h2>${r.nuovi.length ? tab(["Nickname", "Nome", "Squadra", "Iscritto il"], r.nuovi.map(n => [n.nome, n.nome_vero, n.squadra, n.quando])) : "<p>Nessuno.</p>"}
+      <h2>XP per motivo</h2>${Object.keys(r.motivi).length ? tab(["Motivo", "XP"], Object.entries(r.motivi).sort((a, b) => b[1] - a[1])) : "<p>—</p>"}
+      <h2>Badge</h2>${Object.keys(r.badgeNomi).length ? tab(["Badge", "Assegnati"], Object.entries(r.badgeNomi)) : "<p>Nessuno.</p>"}
+      <h2>Sondaggi chiusi</h2>${r.sondaggi.length ? tab(["Domanda", "Votanti", "Risultati"], r.sondaggi.map(s => [s.domanda, s.votanti + "/" + s.aventi, s.risultati])) : "<p>Nessuno.</p>"}
+      <h2>Non visti da 14 giorni (${r.nonVisti.length})</h2><p>${r.nonVisti.map(n => e(n.nome)).join(", ") || "—"}</p>
+      <div class="nota">Gli account fermi a 1 XP o meno (creati ma mai usati, comprese le card del lab non aperte) sono esclusi da attivi, non visti, medie e percentuali.</div>
+      <script>window.onload=()=>setTimeout(()=>window.print(),400)<\/script></body></html>`);
+    w.document.close();
+  }
+  return (
+    <div>
+      <div className="pd-tab-title" style={{ "--pg": "#A3CFFE" }}>📈 Report settimanale</div>
+      <div style={{ display: "flex", gap: 8, alignItems: "flex-end", flexWrap: "wrap", marginBottom: 12 }}>
+        <div><label className="form-label">Un giorno della settimana</label><input className="form-input" type="date" value={giorno} onChange={e => setGiorno(e.target.value)} /></div>
+        <button className="btn btn-ghost btn-sm" onClick={() => setGiorno(g => new Date(new Date(g + "T12:00:00").getTime() - 7 * 864e5).toISOString().slice(0, 10))}>◀ Prima</button>
+        <button className="btn btn-ghost btn-sm" onClick={() => setGiorno(g => new Date(new Date(g + "T12:00:00").getTime() + 7 * 864e5).toISOString().slice(0, 10))}>Dopo ▶</button>
+        <button className="btn btn-yellow" onClick={genera} disabled={lavoro}>{lavoro ? "⏳ Calcolo…" : "📊 Calcola"}</button>
+      </div>
+      <div style={{ fontSize: 13, fontWeight: 800, marginBottom: 12 }}>Settimana: lunedì {fmt(sett.da)} – domenica {fmt(sett.a)}</div>
+      {err && <div className="empty" style={{ color: "var(--rosso, #D41323)" }}>⚠️ {err}</div>}
+      {r && (
+        <div>
+          <div style={{ display: "flex", gap: 8, marginBottom: 12, flexWrap: "wrap" }}>
+            <button className="btn btn-yellow" onClick={pdf}>🖨️ PDF</button>
+            <button className="btn btn-ghost" onClick={excel}>⬇️ Excel</button>
+          </div>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill,minmax(140px,1fr))", gap: 8 }}>
+            {[["Presenze", r.presenze + freccia(r.presenze, r.prima.presenze)], ["Media al giorno", r.mediaGiorno + freccia(r.mediaGiorno, r.prima.media)], ["Giorni aperti", r.giorniApertura],
+              ["Ragazzi diversi", r.presentiDiversi + " (" + r.pctPresenti + "%)"], ["Nuovi iscritti", r.nuovi.length], ["Attivi", r.attivi],
+              ["Mai usati (esclusi)", r.maiUsati], ["Non visti 14 gg", r.nonVisti.length], ["XP dati", r.xpTot], ["Badge", r.badge], ["Messaggi", r.messaggi], ["Sondaggi chiusi", r.sondaggi.length]].map(([t, v]) => (
+              <div key={t} style={{ border: "2px solid #101010", borderRadius: 12, padding: 10 }}><div style={{ fontSize: 22, fontWeight: 900 }}>{v}</div><div style={{ fontSize: 11, fontWeight: 700, color: "var(--text3)" }}>{t}</div></div>
+            ))}
+          </div>
+          {r.top.length > 0 && <div style={{ marginTop: 14 }}><div className="form-label">I più presenti</div>{r.top.map((t, i) => <div key={i} style={{ fontSize: 13 }}>{i + 1}. <b>{t.nome}</b> · {t.presenze}</div>)}</div>}
+        </div>
+      )}
+    </div>
+  );
+}
+
 const EDUCATOR_TABS = [
   ["dashboard","📊","Dashboard"], ["giocatori","👤","Giocatori"], ["classifica","🏆","Classifica"], ["squadre","🛡️","Squadre"],
   ["presenze","✅","Presenze"], ["attivita","⚡","Lab"], ["bigtop","🎪","BIG TOP"], ["sfida","🔥","Sfida"],
   ["badge","🎖️","Badge"], ["streak","🔥","Streak"], ["prenotazioni","📋","Prenotazioni"], ["messaggi","💬","Messaggi"],
   ["diario","📜","Diario"], ["qr","📍","QR"], ["annunci","📢","Annunci"], ["bacheca","📌","Bacheca"], ["social_edu","🌍","Social"], ["export","📤","Export"], ["pulizia","🧹","Pulizia"], ["visibilita","👁️","Vista"], ["notifiche","🔔","Notifiche"], ["azioni","🕐","Cronologia"],["admin","⚙️","Admin"],
+  ["luna","🌙","Missione Luna"], ["sondaggi","🗳️","Sondaggi"], ["report","📈","Report"],
 ]
 const SUPER_PERMS = ["*","admin"];
-const isSuperPerms = perms => Array.isArray(perms) && (perms.includes("*") || EDUCATOR_TABS.every(t => perms.includes(t[0])));
+const TAB_NUOVE_047 = ["luna","sondaggi","report"];
+const isSuperPerms = perms => Array.isArray(perms) && (perms.includes("*") || EDUCATOR_TABS.filter(t => !TAB_NUOVE_047.includes(t[0])).every(t => perms.includes(t[0])));
 const permOk = (perms, tid) => !Array.isArray(perms) || perms.includes("*") || perms.includes(tid);
 
 // Macro-cartelle per la sidebar giardiniere
@@ -11154,11 +12143,11 @@ const EDUCATOR_GROUPS = [
   { id:"gioco", icon:"🎮", label:"Gioco",
     tabs:["dashboard","giocatori","classifica","squadre","presenze","qr"] },
   { id:"attivita_grp", icon:"⚡", label:"Attività",
-    tabs:["attivita","bigtop","sfida","badge","streak","prenotazioni"] },
+    tabs:["attivita","bigtop","sfida","badge","streak","prenotazioni","luna"] },
   { id:"comunicazione", icon:"💬", label:"Comunicazione",
-    tabs:["messaggi","annunci","bacheca","social_edu"] },
+    tabs:["messaggi","annunci","bacheca","social_edu","sondaggi"] },
   { id:"gestione", icon:"📊", label:"Gestione",
-    tabs:["diario","export","pulizia","visibilita","notifiche","azioni","admin"] },
+    tabs:["diario","report","export","pulizia","visibilita","notifiche","azioni","admin"] },
 ];
 const MOB_TABS_IDS = ["giocatori", "presenze", "classifica", "sfida", "qr"];
 
@@ -11545,6 +12534,7 @@ function EducatorShell({ profile, onLogout }) {
   useEffect(() => { document.body.classList.toggle("light", theme === "light"); }, [theme]);
 
   const sharedProps = { sectionColors, setSectionColors, profile };
+  useEffect(() => { lunaAvvia(); }, []);
 
   return (
     <div className="edu-layout">
@@ -11824,6 +12814,9 @@ function EducatorShell({ profile, onLogout }) {
           {tab === "bigtop"       && <BigTopEducatorView profile={profile} />}
           {tab === "sfida"        && <SfidaView {...sharedProps} />}
           {tab === "badge"        && <BadgesView {...sharedProps} />}
+          {tab === "luna"         && <LunaView profile={profile} />}
+          {tab === "sondaggi"     && <SondaggiView profile={profile} />}
+          {tab === "report"       && <ReportView />}
           {tab === "streak"       && <StreakConfigView />}
           {tab === "prenotazioni" && <BookingsView />}
           {tab === "messaggi"     && <MessagesView profile={profile} />}
