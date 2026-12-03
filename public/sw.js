@@ -5,7 +5,7 @@
 // Alla prima apertura ogni dispositivo scarica questo file, butta via le
 // copie vecchie e si ricarica da solo. Funziona anche sui telefoni fermi
 // a versioni precedenti dell'app, perche questo file non dipende da quelle.
-const CACHE = 'pug-v7';
+const CACHE = 'pug-v8';
 const AVATARS = 'pug-avatars-v1';
 
 // ─── INSTALL ──────────────────────────────────────────────
