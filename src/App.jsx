@@ -59,7 +59,7 @@ function localToday() {
 // Fetch della config di visibilità con dedupe: chiamate concorrenti
 // condividono la stessa richiesta (evita doppio fetch al mount).
 // Versione installata su questo dispositivo
-const BUILD = "b88";
+const BUILD = "b90";
 
 // Pulizia totale: scarta il gestore della cache e le copie salvate, poi ricarica.
 async function aggiornaOra() {
@@ -11444,7 +11444,7 @@ function cardTavolaHtml(lista, titolo, opz = {}) {
   const fronte = (e, k) => {
     const g = e.costellazione || e.gruppo || "garden";
     return `<div class="card" style="${pos(k, false)}"><img class="sfondo" src="${base}${CARD_SFONDO[g] || CARD_SFONDO.garden}"/>
-      <div class="av"><img src="${base}${esc(e.avatar_url)}"${opz.bn ? ' style="filter:grayscale(1) contrast(1.15)"' : ""}/></div>
+      <div class="av"><img src="${base}${esc(e.avatar_url)}"${/^\/avatars\/[^/]+\.webp$/.test(e.avatar_url || "") ? ` data-hd="${base}${esc(e.avatar_url.replace("/avatars/", "/avatars-hd/"))}"` : ""}${opz.bn ? ' data-bn="1"' : ""}/></div>
       <div class="nome"><span>${esc(cardNomeLeggibile(e.avatar_nome || e.display_name))}</span></div>
       <div class="qr"><img src="${qrImgFor({ id: e.player_id }, 400)}"/></div>
     </div>`;
@@ -11479,8 +11479,37 @@ function cardTavolaHtml(lista, titolo, opz = {}) {
     var s = box.querySelector('span'); var f = 7;
     while (f > 2.6 && (s.scrollWidth > box.clientWidth + 1 || s.offsetHeight > box.clientHeight + 1)) { f -= 0.25; s.style.fontSize = f + 'mm'; }
   });
+  // Versione ad alta risoluzione dell'avatar, se presente (/avatars-hd/); altrimenti resta quella normale
+  // Prova prima /avatars-hd/, poi /avatars/ saltando la cache (?hd=1); tiene la più grande trovata
+  var hd = Array.prototype.slice.call(document.querySelectorAll('img[data-hd]'));
+  function carica(u){ return new Promise(function(r){ var t = new Image(); t.onload = function(){ r(t); }; t.onerror = function(){ r(null); }; t.src = u; }); }
+  await Promise.all(hd.map(async function(im){
+    var a = im.getAttribute('data-hd');
+    var t = await carica(a);
+    if (!t || t.naturalWidth < 600) { var t2 = await carica(im.getAttribute('src').split('?')[0] + '?hd=1'); if (t2 && (!t || t2.naturalWidth > t.naturalWidth)) t = t2; }
+    if (t && t.naturalWidth > (im.naturalWidth || 0)) await new Promise(function(r){ im.onload = im.onerror = r; im.src = t.src; });
+  }));
   var imgs = Array.prototype.slice.call(document.images);
   await Promise.all(imgs.map(function(im){ return im.complete ? 0 : new Promise(function(r){ im.onload = im.onerror = r; }); }));
+  // Bianco e nero calcolato sui pixel veri (i filtri CSS in stampa abbassano la qualità)
+  var bn = Array.prototype.slice.call(document.querySelectorAll('img[data-bn]'));
+  await Promise.all(bn.map(function(im){
+    try {
+      var w = im.naturalWidth, h = im.naturalHeight; if (!w || !h) return 0;
+      var k = Math.max(1, Math.min(3, Math.round(1000 / Math.max(w, h))));
+      var c = document.createElement('canvas'); c.width = w * k; c.height = h * k;
+      var x = c.getContext('2d'); x.imageSmoothingEnabled = true; x.imageSmoothingQuality = 'high';
+      x.drawImage(im, 0, 0, c.width, c.height);
+      var d = x.getImageData(0, 0, c.width, c.height), p = d.data;
+      for (var i = 0; i < p.length; i += 4) {
+        var g = 0.2126 * p[i] + 0.7152 * p[i + 1] + 0.0722 * p[i + 2];
+        g = (g - 128) * 1.15 + 128; g = g < 0 ? 0 : g > 255 ? 255 : g;
+        p[i] = p[i + 1] = p[i + 2] = g;
+      }
+      x.putImageData(d, 0, 0);
+      return new Promise(function(r){ im.onload = im.onerror = r; im.removeAttribute('data-bn'); im.src = c.toDataURL('image/png'); });
+    } catch (e) { im.style.filter = 'grayscale(1)'; return 0; }
+  }));
   setTimeout(function(){ window.print(); }, 300);
 })();
 <\/script></body></html>`;
